@@ -1,0 +1,199 @@
+#!/bin/bash
+# Root's part of a change between versions of the omarchy-a package; pacman
+# runs it as the package's install script (the recipe's omarchy-a.install,
+# in the Orchard package repository, only calls this). The tablet user's part
+# is a migration (/usr/share/omarchy/migrations), never this.
+#
+#   package-install post-install NEW
+#   package-install post-upgrade NEW OLD
+set -euo pipefail
+
+# The system services whose code this package ships and that keep running
+# across an update. A logout restarts the session but not them, so the old
+# code would go on talking to the new session: omarchy-powerd's lock requests
+# fail against a newer shell and Power only dims the screen. orchard-ssh and
+# orchard-usb-network are not here: restarting them would cut the SSH or USB
+# link an update may be running over, and what keeps running in them is
+# dropbear and busybox, not code of this package. The others are oneshots.
+# omarchy-nand-rootcheck runs only where the root is on Apple's raw NAND;
+# try-restart leaves it alone everywhere else.
+SERVICES=(omarchy-powerd.service omarchy-powerprofilesd.service omarchy-nand-rootcheck.service)
+
+# Only on a running system: in a chroot or an image build there is no PID 1 of
+# its own to ask, and the services start fresh at the first boot anyway.
+restart_services() {
+  [[ -d /run/systemd/system && ! -L /run/systemd/system ]] || return 0
+  ! systemd-detect-virt --quiet --chroot 2>/dev/null || return 0
+  systemctl daemon-reload || echo "omarchy-a: systemd did not reload its units" >&2
+  # try-restart: a stopped or disabled service stays as it is. --no-block: the
+  # transaction never waits on it.
+  systemctl --no-block try-restart "${SERVICES[@]}" ||
+    echo "omarchy-a: restart ${SERVICES[*]} by hand, or restart the tablet" >&2
+}
+
+# Tablets already installed never went through assemble-rootfs's enable, and
+# Arch does not enable systemd-oomd by default. Only once: on an install, or
+# on the upgrade from a version before it (0.4.11), so a tablet whose owner
+# turned it off keeps it off. Skip the ARMv7 kernel, which has no PSI; there
+# systemd's own unit conditions keep the service idle anyway.
+enable_oomd() {
+  [[ -d /run/systemd/system && ! -L /run/systemd/system ]] || return 0
+  ! systemd-detect-virt --quiet --chroot 2>/dev/null || return 0
+  [[ -e /proc/pressure/memory ]] || return 0
+  systemctl enable --now systemd-oomd.service ||
+    echo "omarchy-a: enable systemd-oomd by hand, or restart the tablet" >&2
+}
+
+# Whether the version upgraded from never enabled systemd-oomd: a release
+# before 0.4.11. The 0.4.10.rN nightlies did already: each is built on the
+# change that enables it (the first commit after the v0.4.10 tag), so on an
+# upgrade from one the owner's choice since then stands.
+oomd_never_enabled() {
+  [[ -n $1 && $1 != 0.4.10.r* ]] && (( $(vercmp "$1" 0.4.11) < 0 ))
+}
+
+# Tablets installed before omarchy-powerprofilesd.service never had it enabled
+# by the image. Once (the stamp), so an owner who disables it keeps that
+# choice. Without --now: D-Bus activation (/usr/share/dbus-1/system-services)
+# starts it on its first use after pacman's dbus reload, unless the owner
+# masked the unit.
+enable_powerprofilesd() {
+  local stamp=/var/lib/omarchy-a/powerprofilesd.enabled
+  [[ ! -e $stamp ]] || return 0
+  [[ -d /run/systemd/system && ! -L /run/systemd/system ]] || return 0
+  ! systemd-detect-virt --quiet --chroot 2>/dev/null || return 0
+  if systemctl enable omarchy-powerprofilesd.service; then
+    { mkdir -p "${stamp%/*}" && : >"$stamp"; } 2>/dev/null || true
+  else
+    echo "omarchy-a: enable omarchy-powerprofilesd.service by hand" >&2
+  fi
+}
+
+# Tablets installed before omarchy-big-cores.service never had it enabled by
+# the image. Once (the stamp), so an owner who disables it keeps that choice.
+enable_big_cores() {
+  local stamp=/var/lib/omarchy-a/big-cores.enabled
+  [[ ! -e $stamp ]] || return 0
+  [[ -d /run/systemd/system && ! -L /run/systemd/system ]] || return 0
+  ! systemd-detect-virt --quiet --chroot 2>/dev/null || return 0
+  # restart_services, which runs first, has reloaded the units.
+  if systemctl enable --now omarchy-big-cores.service; then
+    { mkdir -p "${stamp%/*}" && : >"$stamp"; } 2>/dev/null || true
+  else
+    echo "omarchy-a: enable omarchy-big-cores.service by hand" >&2
+  fi
+}
+
+# Tablets installed before the image enabled fstrim.timer never trim their
+# storage. Once (the stamp), so an owner who disables it keeps that choice.
+enable_fstrim() {
+  local stamp=/var/lib/omarchy-a/fstrim.enabled
+  [[ ! -e $stamp ]] || return 0
+  [[ -d /run/systemd/system && ! -L /run/systemd/system ]] || return 0
+  ! systemd-detect-virt --quiet --chroot 2>/dev/null || return 0
+  if systemctl enable --now fstrim.timer; then
+    { mkdir -p "${stamp%/*}" && : >"$stamp"; } 2>/dev/null || true
+  else
+    echo "omarchy-a: enable fstrim.timer by hand" >&2
+  fi
+}
+
+post_install() {
+  # A tablet installed before this package had the desktop copied into the
+  # tablet user's home, its commands linked from /usr/local/bin and its helpers
+  # in /usr/local/libexec, none of them owned by a package. The package's are
+  # in /usr/share/omarchy, /usr/bin and /usr/libexec; links into the old copy
+  # would come first on PATH. The copy itself goes with a migration.
+  local link
+  for link in /usr/local/bin/*; do
+    case "$(readlink "$link" 2>/dev/null)" in
+      /home/*/.local/share/omarchy-ipad/bin/*) rm -f -- "$link" ;;
+    esac
+  done
+  rm -f -- /usr/local/bin/omarchy-auto-brightness \
+    /usr/local/libexec/arch-ipad-first-theme /usr/local/libexec/arch-ipad-scale-output \
+    /usr/local/libexec/arch-ipad-auto-brightness /usr/local/libexec/arch-ipad-rotate-output \
+    /usr/local/libexec/arch-ipad-touch-output /usr/local/libexec/arch-ipad-login-session \
+    /usr/local/libexec/omarchy-greeter-session /usr/local/share/applications/foot.desktop \
+    /arch-ipad-ui-manifest.json
+  # Only when nothing else is in them.
+  rmdir /usr/local/libexec 2>/dev/null || true
+  rmdir /usr/local/share/applications 2>/dev/null || true
+  # The image's copy of the services may be running.
+  restart_services
+  enable_oomd
+  enable_powerprofilesd
+  enable_big_cores
+  enable_fstrim
+  sign_repositories
+  move_to_edge
+}
+
+# A tablet on the retired nightly channel ([omarchy-a-nightly]) gets the edge
+# repository ([orchard-edge]) in its place. Moving the packages needs no step
+# of its own: each -dev twin in [orchard-edge] replaces its package, so the
+# owner's next pacman -Syu swaps them in, whenever there is a network (a first
+# boot never has one). The first-boot service that used to move a tablet
+# (omarchy-channel-edge.service) is gone: its enablement and stamps go too.
+move_to_edge() {
+  local conf=/etc/pacman.conf state=/var/lib/omarchy-a new
+  rm -f /etc/systemd/system/multi-user.target.wants/omarchy-channel-edge.service \
+    "$state/edge-move.done" "$state/channel-edge.done" "$state/channel-stable.chosen"
+  [[ -f $conf ]] || return 0
+  if grep -qx '\[omarchy-a-nightly\]' "$conf"; then
+    new=$(mktemp)
+    if /usr/lib/omarchy-a/channel-repository edge "$conf" >"$new"; then
+      # cat keeps the file's owner and mode.
+      cat "$new" >"$conf"
+      echo "omarchy-a: the nightly channel is now edge: $conf lists [orchard-edge]"
+    else
+      echo "omarchy-a: run omarchy-channel-set edge by hand to leave the retired nightly channel" >&2
+    fi
+    rm -f "$new"
+  fi
+}
+
+# [orchard] and [orchard-edge] move to their signed copies (signed-repositories)
+# once pacman trusts every key orchard-keyring lists: omarchy-a depends on it,
+# so in the update that brings it its install script has already added the
+# key, just before this one runs. Until then the tablet stays on the unsigned
+# releases, which keep every package, and the next update tries again: never
+# a pacman.conf that asks for signatures pacman cannot check.
+sign_repositories() {
+  local conf=/etc/pacman.conf trusted=/usr/share/pacman/keyrings/orchard-trusted fingerprint new
+  [[ -f $conf ]] && grep -q '/OrchardLinux/packages/releases/download/repo-' "$conf" || return 0
+  [[ -s $trusted ]] || { echo "omarchy-a: orchard-keyring is not installed; [orchard] stays unsigned" >&2; return 0; }
+  # The check every pacman transaction of the desktop makes first (pacman-keyring ready).
+  fingerprint=$(/usr/lib/omarchy-a/pacman-keyring trusted) ||
+    { echo "omarchy-a: pacman does not trust the key $fingerprint yet; [orchard] stays unsigned" >&2; return 0; }
+  new=$(mktemp)
+  if /usr/lib/omarchy-a/signed-repositories "$conf" >"$new" && cat "$new" >"$conf"; then
+    # cat keeps the file's owner and mode.
+    echo "omarchy-a: [orchard] and [orchard-edge] are signed now: $conf lists their signed copies"
+  else
+    echo "omarchy-a: $conf still lists the unsigned [orchard]; the next update tries again" >&2
+  fi
+  rm -f "$new"
+}
+
+post_upgrade() {
+  local old=${1:-}
+  # The login screen is gone (the session starts locked): its copies of the
+  # theme, which the tablet user published for it, have no reader any more.
+  rm -rf -- /var/lib/omarchy-greeter-theme
+  restart_services
+  if oomd_never_enabled "$old"; then
+    enable_oomd
+  fi
+  enable_powerprofilesd
+  enable_big_cores
+  enable_fstrim
+  sign_repositories
+  move_to_edge
+}
+
+case "${1:-}" in
+  post-install) post_install ;;
+  post-upgrade) post_upgrade "${3:-}" ;;
+  *) echo "Usage: package-install post-install|post-upgrade" >&2; exit 2 ;;
+esac

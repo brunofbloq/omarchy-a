@@ -14,10 +14,29 @@ function parseNetworkStatus(raw) {
   }
 }
 
-function wifiIconFor(strength) {
-  var icons = ["󰤯", "󰤟", "󰤢", "󰤥", "󰤨"]
-  var index = Math.max(0, Math.min(4, Math.ceil(strength / 20) - 1))
-  return icons[index]
+// NetworkManager turns dBm into its 0-100 strength with two formulas: scan
+// results map -100..-40 dBm linearly onto 0..100, and the connected access
+// point's station refresh uses dBm + 120 (floor 30 at -90 dBm). The same link
+// reads 83 after a scan and 70 between scans at -50 dBm. The two only meet at
+// -70 dBm, so every cut-off leaves a few dB where they disagree; these keep
+// those bands to about 4 dB: full from -60 dBm (-64 for scan results), three
+// from -70, two from -80 (-76), one down to about -90.
+// Where each Wi-Fi bar starts, in percent.
+var wifiEdges = [15, 40, 50, 60]
+
+// The bars for strength; the bars shown, if given, stay until strength is 5 past their band.
+function wifiLevel(strength, shown) {
+  var level = 0
+  while (level < wifiEdges.length && strength >= wifiEdges[level]) level++
+  if (shown >= 0 && shown <= wifiEdges.length
+      && strength >= (shown > 0 ? wifiEdges[shown - 1] - 5 : -Infinity)
+      && strength < (shown < wifiEdges.length ? wifiEdges[shown] + 5 : Infinity))
+    return shown
+  return level
+}
+
+function wifiIconFor(strength, shown) {
+  return ["󰤯", "󰤟", "󰤢", "󰤥", "󰤨"][wifiLevel(strength, shown)]
 }
 
 // The connected network's own strength comes from the access points
@@ -44,22 +63,24 @@ function parseActiveApSignal(raw) {
 
 // A known plain-HTTP endpoint lets the network redirect the browser to its
 // login page. Never execute or automatically open an untrusted Location header.
-var captivePortalUrl = "http://ping.archlinux.org/nm-check.txt"
+var captivePortalUrl = "http://ping.omacom.io/nm-check.txt"
 
-function connectivityState(kind, connectivity, states, checksEnabled) {
+function connectivityState(kind, connectivity, states, checksEnabled, limitedSettled) {
   if (kind === "disconnected") return "none"
   // Ignore stale cached results when the operator has disabled probing.
   if (!checksEnabled) return "unknown"
   if (connectivity === states.Portal) return "portal"
-  if (connectivity === states.Limited) return "limited"
+  // NetworkManager reports Limited for every fresh link until its first probe
+  // answers, so it is only an outage once it has held.
+  if (connectivity === states.Limited) return limitedSettled ? "limited" : "unknown"
   if (connectivity === states.Full) return "full"
   if (connectivity === states.None) return "none"
   return "unknown"
 }
 
-function connectionIcon(kind, signalStrength, connectivity) {
+function connectionIcon(kind, signalStrength, connectivity, shownLevel) {
   var restricted = connectivity === "portal" || connectivity === "limited"
-  if (kind === "wifi") return restricted ? "󰤩" : wifiIconFor(signalStrength)
+  if (kind === "wifi") return restricted ? "󰤩" : wifiIconFor(signalStrength, shownLevel)
   if (kind === "ethernet") return restricted ? "󰈂" : "󰈀"
   return "󰤮"
 }
@@ -258,6 +279,15 @@ function pingPacketLossPercent(samples) {
   return Math.round((lost / values.length) * 100)
 }
 
+// Ping and loss only mean something once the internet is reachable. Behind a
+// portal, on a limited link or offline every probe is lost by design, so the
+// rows read "--" instead of a "Timeout" and "100%" that just restate that.
+function internetPingReadable(samples, connectivity) {
+  var values = Array.isArray(samples) ? samples : []
+  if (connectivity === "portal" || connectivity === "limited" || connectivity === "none") return false
+  return values.length > 0
+}
+
 function formatPacketLoss(percent, hasSamples, fmt) {
   var f = formatter(fmt)
   if (hasSamples === false) return "--"
@@ -333,11 +363,45 @@ function wifiRow(network) {
   }
 }
 
-function sortWifiRows(rows) {
+// Every listed network's state as one comparable value. A network can connect,
+// drop, be saved or be forgotten without the list itself changing.
+function wifiStateKey(networks) {
+  var list = networks || []
+  var keys = []
+  for (var i = 0; i < list.length; i++) {
+    var n = list[i]
+    if (n) keys.push([n.name || "", !!n.connected, !!n.known, !!n.stateChanging, n.security].join("\u001f"))
+  }
+  return keys.sort().join("\u001e")
+}
+
+// `held` is the list on screen, passed while a passphrase is being typed: its
+// rows keep their place and their last signal reading, so a scan doesn't
+// reshuffle the list (or rebuild it over a signal wobble) under the prompt.
+// New networks slot in by signal after them; connected and known still lead,
+// so the section headers stay right.
+function sortWifiRows(rows, held) {
   var nets = Array.isArray(rows) ? rows.slice() : []
+  // No prototype, so an SSID like "hasOwnProperty" is just a key.
+  var place = Object.create(null)
+  var heldList = Array.isArray(held) ? held : []
+  for (var i = 0; i < heldList.length; i++) {
+    if (heldList[i]) place[heldList[i].ssid] = i
+  }
+  nets = nets.map(function(row) {
+    if (!(row.ssid in place)) return row
+    var copy = {}
+    for (var key in row) copy[key] = row[key]
+    copy.signal = heldList[place[row.ssid]].signal
+    return copy
+  })
   nets.sort(function(a, b) {
     if (a.connected !== b.connected) return a.connected ? -1 : 1
     if (a.known !== b.known) return a.known ? -1 : 1
+    var aHeld = a.ssid in place
+    var bHeld = b.ssid in place
+    if (aHeld !== bHeld) return aHeld ? -1 : 1
+    if (aHeld) return place[a.ssid] - place[b.ssid]
     return b.signal - a.signal
   })
   return nets
@@ -373,6 +437,17 @@ function canForgetNetwork(network) {
 // `connection edit` editor -- argv is world-readable in /proc, so the secret
 // must never be an argument (printf is a bash builtin, so no process spawns
 // with it either).
+// Stops a connect still under way on the Wi-Fi device $1. The network's own
+// disconnect() refuses one that is not connected yet, so this takes the
+// device's activating connection down in NetworkManager. That keeps the one
+// profile from joining on its own again until it is chosen, and leaves every
+// other known network free to; a connect that has just finished is left up.
+var cancelConnectScript =
+  "[ -n \"$1\" ] || exit 0;" +
+  " case $(nmcli -g GENERAL.STATE device show \"$1\" 2>/dev/null) in 100*) exit 0;; esac;" +
+  " u=$(nmcli -g GENERAL.CON-UUID device show \"$1\" 2>/dev/null);" +
+  " [ -n \"$u\" ] && exec nmcli connection down uuid \"$u\""
+
 var enterpriseConnectScript =
   "u=$(uuidgen); IFS= read -r pw;" +
   " nmcli connection add type wifi con-name \"$1\" ssid \"$1\" connection.uuid \"$u\"" +
@@ -381,6 +456,59 @@ var enterpriseConnectScript =
   " && printf 'set 802-1x.password %s\\nsave\\nquit\\n' \"$pw\" | nmcli connection edit uuid \"$u\" >/dev/null" +
   " && nmcli connection up uuid \"$u\"" +
   " || { nmcli connection delete uuid \"$u\" >/dev/null 2>&1; false; }"
+
+// Joins a network that does not show its name (Settings > Wi-Fi > Other…):
+// $1 the name, $2 the key management (none, wpa-psk or sae), the passphrase
+// on stdin, saved into the profile through `nmcli connection edit`, never in
+// argv. A failed join leaves no profile behind.
+var hiddenConnectScript =
+  "u=$(uuidgen); IFS= read -r pw;" +
+  " if [ \"$2\" = none ]; then" +
+  "   nmcli connection add type wifi con-name \"$1\" ssid \"$1\" connection.uuid \"$u\" 802-11-wireless.hidden yes >/dev/null;" +
+  " else" +
+  "   nmcli connection add type wifi con-name \"$1\" ssid \"$1\" connection.uuid \"$u\" 802-11-wireless.hidden yes" +
+  "     wifi-sec.key-mgmt \"$2\" >/dev/null" +
+  "   && printf 'set 802-11-wireless-security.psk %s\\nsave\\nquit\\n' \"$pw\" | nmcli connection edit uuid \"$u\" >/dev/null;" +
+  " fi" +
+  " && nmcli -w 30 connection up uuid \"$u\" >/dev/null" +
+  " || { nmcli connection delete uuid \"$u\" >/dev/null 2>&1; false; }"
+
+// Whether the Wi-Fi chip can join a WPA3 (SAE) network, from `iw phy`: SAE
+// in the host (mac80211 drivers: "SAE with AUTHENTICATE command"), in the
+// firmware (the SAE_OFFLOAD extended feature) or the SAE AKM (00-0f-ac:8) in
+// its suites. Broadcom FullMAC chips without SAE firmware list none of them.
+// NetworkManager's WirelessCapabilities has no SAE bit to ask instead.
+function canJoinSae(iwPhy) {
+  var text = String(iwPhy || "")
+  return /SAE with AUTHENTICATE command/.test(text) || /\[ SAE_OFFLOAD \]/.test(text) || /00-0f-ac:8\b/.test(text)
+}
+
+// The networks that take only WPA3 (SAE): from `nmcli -t -f SSID,WPA-FLAGS,RSN-FLAGS
+// device wifi list --rescan no`. A name counts only when every access point
+// with it offers SAE without a WPA2 passphrase (WPA3 transition networks
+// take both), so a chip without SAE can join none of them.
+function wpa3OnlySsids(nmcliTerse) {
+  var joinable = {}, sae = {}
+  String(nmcliTerse || "").split("\n").forEach(function(line) {
+    if (!line) return
+    // Terse fields are split on unescaped ':'; '\:' and '\\' are escapes.
+    var fields = [], cur = ""
+    for (var i = 0; i < line.length; i++) {
+      var c = line[i]
+      if (c === "\\" && i + 1 < line.length) { cur += line[++i]; continue }
+      if (c === ":") { fields.push(cur); cur = ""; continue }
+      cur += c
+    }
+    fields.push(cur)
+    if (fields.length < 3 || !fields[0]) return
+    var ssid = fields[0], wpa = fields[1].split(" "), rsn = fields[2].split(" ")
+    var saeOnly = rsn.indexOf("sae") >= 0 && rsn.indexOf("psk") < 0 && wpa.indexOf("psk") < 0
+                  && rsn.indexOf("802.1X") < 0 && wpa.indexOf("802.1X") < 0
+    if (saeOnly) sae[ssid] = true
+    else joinable[ssid] = true
+  })
+  return Object.keys(sae).filter(function(ssid) { return !joinable[ssid] }).sort()
+}
 
 function networkFailureReason(reason, needsCredentials, reasons, tr) {
   var t = typeof tr === "function" ? tr : function(key, english) { return english }
@@ -408,6 +536,7 @@ function shouldRepromptPassphrase(reason, needsCredentials, reasons) {
 if (typeof module !== "undefined") {
   module.exports = {
     parseNetworkStatus: parseNetworkStatus,
+    wifiLevel: wifiLevel,
     wifiIconFor: wifiIconFor,
     connectionIcon: connectionIcon,
     connectedSignalStrength: connectedSignalStrength,
@@ -426,16 +555,22 @@ if (typeof module !== "undefined") {
     throughputState: throughputState,
     pingLatencyState: pingLatencyState,
     pingPacketLossPercent: pingPacketLossPercent,
+    internetPingReadable: internetPingReadable,
     formatPacketLoss: formatPacketLoss,
     formatBytes: formatBytes,
     formatRate: formatRate,
     formatPingLatency: formatPingLatency,
     wifiRow: wifiRow,
+    wifiStateKey: wifiStateKey,
     sortWifiRows: sortWifiRows,
     wifiSectionTitle: wifiSectionTitle,
     requiresCredentials: requiresCredentials,
     canForgetNetwork: canForgetNetwork,
     enterpriseConnectScript: enterpriseConnectScript,
+    hiddenConnectScript: hiddenConnectScript,
+    canJoinSae: canJoinSae,
+    wpa3OnlySsids: wpa3OnlySsids,
+    cancelConnectScript: cancelConnectScript,
     networkFailureReason: networkFailureReason,
     shouldRepromptPassphrase: shouldRepromptPassphrase
   }

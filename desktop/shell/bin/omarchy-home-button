@@ -1,0 +1,15 @@
+#!/bin/bash
+
+# omarchy:summary=The Home button: the home screen (the launcher without a touch screen), or the overview when pressed twice
+# omarchy:hidden=true
+
+# omarchy-powerd runs this when Home comes up after a press alone on a lit
+# screen: it reads the button itself, so a press that woke the screen or
+# was half of Home + Power (a screenshot) never gets here, and no keyboard
+# state or compositor binding stands in between.
+runtime="${XDG_RUNTIME_DIR:-/run/user/$UID}"
+overview=0
+[[ -e $runtime/omarchy-overview-open ]] && overview=1
+# Reuse the packaged transport in this Bash process, including powerd's
+# display recovery. Its native socket, timeout and fallback match the CLI.
+source "${OMARCHY_PATH:?}/bin/omarchy-shell" shell home "$overview" "$(( ${EPOCHREALTIME/[.,]/} / 1000 ))"

@@ -1,0 +1,28 @@
+#!/bin/bash
+
+# omarchy:summary=Follow the window overview: note whether it is open, and put the app drawer away as it opens
+# omarchy:args=opened|closed
+# omarchy:hidden=true
+
+# labwc runs this when its overview opens and when it closes. The note is how
+# omarchy-home-button knows that Home should close the overview.
+state="${XDG_RUNTIME_DIR:-/run/user/$UID}/omarchy-overview-open"
+case ${1:-} in
+opened)
+  : >"$state"
+  # It would lie over it. The keyboard stays: labwc draws it into the card
+  # of the window it types into and tells the keyboard service itself when
+  # the overview opens and closes.
+  omarchy-shell -q omarchy.dock closeApps
+  # With no window in it, the shell takes it on to the home screen.
+  omarchy-shell -q omarchy.overview opened
+  ;;
+closed)
+  rm -f "$state"
+  omarchy-shell -q omarchy.overview closed
+  ;;
+*)
+  echo "Usage: omarchy-overview-changed opened|closed" >&2
+  exit 1
+  ;;
+esac

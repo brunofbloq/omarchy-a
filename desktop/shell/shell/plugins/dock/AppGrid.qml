@@ -27,14 +27,18 @@ Item {
   property point menuPoint
   property string filterText: ""
   property int selectedIndex: 0
-  property var apps: []
+  readonly property var apps: !appLibrary ? [] : !filterText ? appLibrary.entries
+    : appLibrary.sortedEntries(filterText).map(function(row) { return row.entry })
 
+  readonly property var layoutScreen: panel.targetScreen || panel.focusedScreen()
   readonly property int iconSize: Math.round(56 * Style.fontScale)
   readonly property int labelHeight: Math.ceil(labelMetrics.height) * 2
+  readonly property bool showVersions: !!appLibrary && appLibrary.showVersions
+  readonly property int versionHeight: showVersions ? Style.spacing.xs + Math.ceil(versionMetrics.height) : 0
   readonly property int cellGutter: Style.spacing.sm
   readonly property int cellPadding: Style.spacing.lg
   readonly property int cellWidth: Math.round(iconSize * 2.2)
-  readonly property int cellHeight: cellPadding * 2 + iconSize + Style.spacing.md + labelHeight
+  readonly property int cellHeight: cellPadding * 2 + iconSize + Style.spacing.md + labelHeight + versionHeight
   readonly property int maxColumns: 7
   readonly property int visibleRows: 4
   readonly property int borderWidth: Math.max(1, Style.space(2))
@@ -46,24 +50,17 @@ Item {
 
   // The card fits whole columns, and the grid sits centered in it so any
   // leftover width splits evenly on both sides.
-  readonly property int cardWidth: Math.min(panel.width - screenMargin * 2, maxColumns * cellWidth + inset * 2)
+  readonly property int cardWidth: Math.min((layoutScreen ? layoutScreen.width : 0) - screenMargin * 2, maxColumns * cellWidth + inset * 2)
   readonly property int columns: Math.max(1, Math.floor((cardWidth - inset * 2) / cellWidth))
   readonly property int gridWidth: columns * cellWidth
-  readonly property int cardHeight: Math.min(panel.height - screenMargin * 2, inset * 2 + headerHeight + headerSpacing + visibleRows * cellHeight)
+  readonly property int cardHeight: Math.min((layoutScreen ? layoutScreen.height : 0) - screenMargin * 2, inset * 2 + headerHeight + headerSpacing + visibleRows * cellHeight)
 
   function open() {
     root.selectedIndex = 0
-    if (root.appLibrary) root.appLibrary.refreshIcons()
-    // The cells from last time are reused when nothing changed, so the grid
-    // opens with its icons already drawn.
-    if (root.appsStale || root.filterText !== "" || root.apps.length === 0) {
-      root.filterText = ""
-      root.rebuild()
-    } else {
-      grid.positionViewAtBeginning()
-    }
+    root.filterText = ""
+    grid.positionViewAtBeginning()
     root.opened = true
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    Qt.callLater(function() { searchField.forceActiveFocus() })
   }
 
   function close() {
@@ -100,13 +97,15 @@ Item {
 
   function cancelUninstall() {
     root.uninstallEntry = null
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    Qt.callLater(function() { searchField.forceActiveFocus() })
   }
 
   function confirmUninstall() {
     var entry = root.uninstallEntry
     root.uninstallEntry = null
-    root.close()
+    // The grid stays open: the app drops out of it once it is gone, and only
+    // an uninstall that needs a terminal closes it.
+    Qt.callLater(function() { searchField.forceActiveFocus() })
     if (entry && root.appLibrary) root.appLibrary.remove(entry.id, root.appLibrary.entryName(entry))
   }
 
@@ -120,18 +119,13 @@ Item {
     else root.open()
   }
 
-  function rebuild() {
-    root.appsStale = false
-    var rows = root.appLibrary ? root.appLibrary.sortedEntries(root.filterText) : []
-    root.apps = rows.map(function(row) { return row.entry })
-    root.selectedIndex = Math.max(0, Math.min(root.selectedIndex, root.apps.length - 1))
-    grid.positionViewAtBeginning()
-  }
+  onFilterTextChanged: if (searchField.text !== filterText) searchField.text = filterText
+  onAppsChanged: selectedIndex = Math.max(0, Math.min(selectedIndex, apps.length - 1))
 
   function setFilter(text) {
     root.filterText = text
     root.selectedIndex = 0
-    root.rebuild()
+    grid.positionViewAtBeginning()
   }
 
   function select(delta) {
@@ -154,15 +148,16 @@ Item {
     font.pixelSize: Style.font.body
   }
 
-  // Apps installed or removed while the grid is closed are picked up when it
-  // next opens.
-  property bool appsStale: false
+  FontMetrics {
+    id: versionMetrics
+    font.family: Style.font.menuFamily
+    font.pixelSize: Style.font.caption
+  }
 
   Connections {
     target: root.appLibrary
-    function onAppsChanged() {
-      if (root.opened) root.rebuild()
-      else root.appsStale = true
+    function onRemovalNeedsTerminal() {
+      if (root.opened) root.close()
     }
   }
 
@@ -175,7 +170,10 @@ Item {
       color: Commons.Color.menu.scrim
       opacity: root.dragging ? 0 : 1
 
-      Behavior on opacity { NumberAnimation { duration: 150 } }
+      Behavior on opacity {
+        id: scrimFade
+        NumberAnimation { duration: Style.duration(scrimFade.targetValue > 0 ? 150 : 100); easing.type: Easing.OutCubic }
+      }
     }
 
     MouseArea {
@@ -198,7 +196,10 @@ Item {
       padding: root.contentMargin
       opacity: root.dragging ? 0 : 1
 
-      Behavior on opacity { NumberAnimation { duration: 150 } }
+      Behavior on opacity {
+        id: cardFade
+        NumberAnimation { duration: Style.duration(cardFade.targetValue > 0 ? 150 : 100); easing.type: Easing.OutCubic }
+      }
 
       MouseArea {
         anchors.fill: parent
@@ -228,7 +229,9 @@ Item {
       Item {
         id: keyCatcher
         anchors.fill: parent
-        focus: true
+
+        // Focus is on searchField, which forwards every key here first;
+        // what this leaves unaccepted is typed into the search.
 
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function(event) {
@@ -240,8 +243,6 @@ Item {
             if (root.menuEntry) root.menuEntry = null
             else if (root.filterText) root.setFilter("")
             else root.close()
-          } else if (Util.editsFilter(event, root.filterText)) {
-            root.setFilter(Util.editedFilter(event, root.filterText))
           } else if (Util.readingKey(event) === Qt.Key_Left) {
             root.select(-1)
           } else if (Util.readingKey(event) === Qt.Key_Right) {
@@ -252,8 +253,6 @@ Item {
             root.select(root.columns)
           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
             root.launch(root.selectedIndex)
-          } else if (event.text && event.text.length === 1 && event.text.charCodeAt(0) >= 32 && event.text.charCodeAt(0) !== 127) {
-            root.setFilter(root.filterText + event.text)
           } else {
             return
           }
@@ -277,18 +276,29 @@ Item {
           radius: Style.cornerRadius
           color: Util.alpha(Commons.Color.menu.text, 0.06)
 
-          Text {
+          // A text field, so the on-screen keyboard and input methods
+          // (fcitx5) see it; the placeholder shows while it is empty.
+          FilterInput {
+            id: searchField
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.leftMargin: Style.spacing.controlPaddingX
             anchors.rightMargin: Style.spacing.controlPaddingX
             anchors.verticalCenter: parent.verticalCenter
-            textFormat: Text.PlainText
-            text: root.filterText || Commons.I18n.t("dock.searchApps")
+            keyHandler: keyCatcher
             color: Commons.Color.menu.text
-            opacity: root.filterText ? 1 : 0.58
             font.family: Style.font.menuFamily
             font.pixelSize: Style.font.heading
+            onTextChanged: if (text !== root.filterText) root.setFilter(text)
+          }
+          Text {
+            anchors.fill: searchField
+            visible: searchField.text === ""
+            textFormat: Text.PlainText
+            text: Commons.I18n.t("dock.searchApps")
+            color: Commons.Color.menu.text
+            opacity: 0.58
+            font: searchField.font
             elide: Text.ElideRight
           }
         }
@@ -300,7 +310,7 @@ Item {
           GridView {
             id: grid
             anchors.fill: parent
-            model: root.apps
+            model: root.apps.length
             clip: true
             cellWidth: root.cellWidth
             cellHeight: root.cellHeight
@@ -310,7 +320,7 @@ Item {
               id: cell
 
               required property int index
-              required property var modelData
+              readonly property var modelData: root.apps[index] || null
               readonly property bool selected: index === root.selectedIndex
               property point pressPoint
               // A press that wanders is a drag in the making, not a click.
@@ -319,20 +329,17 @@ Item {
               width: root.cellWidth
               height: root.cellHeight
 
-              Image {
+              AppIconImage {
                 id: icon
                 anchors.horizontalCenter: parent.horizontalCenter
                 y: root.cellPadding
                 width: root.iconSize
                 height: root.iconSize
-                sourceSize: Qt.size(root.iconSize * 2, root.iconSize * 2)
-                source: root.appLibrary ? root.appLibrary.iconSource(cell.modelData.icon) : ""
-                fillMode: Image.PreserveAspectFit
+                outputScale: root.layoutScreen ? root.layoutScreen.devicePixelRatio : 1
+                source: cell.modelData && root.appLibrary ? root.appLibrary.rasterSource(cell.modelData.icon, pixelSize) : ""
                 // Loaded with the cell, from Qt's image cache after the first
                 // open, so icons do not pop in after the grid has appeared.
                 asynchronous: false
-                smooth: true
-                mipmap: true
               }
 
               // The selection marks the app's name, not the whole cell.
@@ -359,6 +366,23 @@ Item {
                 verticalAlignment: Text.AlignTop
                 wrapMode: Text.Wrap
                 maximumLineCount: 2
+                elide: Text.ElideRight
+              }
+
+              // The focused app reveals its version beneath its name.
+              Text {
+                anchors.top: label.bottom
+                anchors.topMargin: Style.spacing.xs * 2
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: label.width
+                visible: root.showVersions && cell.selected
+                textFormat: Text.PlainText
+                text: root.appLibrary ? root.appLibrary.version(cell.modelData) : ""
+                color: Commons.Color.menu.text
+                opacity: 0.58
+                font.family: Style.font.menuFamily
+                font.pixelSize: Style.font.caption
+                horizontalAlignment: Text.AlignHCenter
                 elide: Text.ElideRight
               }
 
@@ -412,17 +436,14 @@ Item {
       }
     }
     // The dragged app's icon, under the pointer.
-    Image {
+    AppIconImage {
       visible: root.dragging && !!root.dragEntry
       x: root.dragPoint.x - width / 2
       y: root.dragPoint.y - height / 2
       width: root.iconSize
       height: root.iconSize
-      sourceSize: Qt.size(root.iconSize * 2, root.iconSize * 2)
-      source: root.dragEntry && root.appLibrary ? root.appLibrary.iconSource(root.dragEntry.icon) : ""
-      fillMode: Image.PreserveAspectFit
-      smooth: true
-      mipmap: true
+      outputScale: root.layoutScreen ? root.layoutScreen.devicePixelRatio : 1
+      source: root.dragEntry && root.appLibrary ? root.appLibrary.rasterSource(root.dragEntry.icon, pixelSize) : ""
     }
 
     // Right-click on an app: open it, or keep it in the dock or take it out.

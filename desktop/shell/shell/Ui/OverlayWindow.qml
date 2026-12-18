@@ -16,8 +16,22 @@ PanelWindow {
   property int shownLayer: Quickshell.env("OMARCHY_TOUCH_MODE") === "1" ? WlrLayer.Top : WlrLayer.Overlay
   property int shownKeyboardFocus: WlrKeyboardFocus.Exclusive
 
+  // Taking the keyboard focus from the app below: the app's text field going
+  // off is no reason to put the on-screen keyboard away, which stays as the
+  // app left it (omarchy-keyboard hold … release), until this closes.
+  KeyboardSession {
+    action: "hold"
+    active: window.shown && window.shownKeyboardFocus !== WlrKeyboardFocus.None
+  }
+
   property var targetScreen: null
   readonly property bool usingHyprland: !!Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE")
+  // Once geometry is ready, the first frame shows the opening content. Waiting
+  // a turn, and starting the entrance fully transparent, spent the window's
+  // first frame (the costly one, which builds its graphics context and
+  // scene) and the next one on nothing visible. Hyprland keeps the deferred
+  // check, for the output scale that can arrive after the geometry there.
+  readonly property bool fastReveal: !usingHyprland
   readonly property var targetMonitor: {
     var monitors = Hyprland.monitors.values
     for (var i = 0; i < monitors.length; i++) {
@@ -35,9 +49,14 @@ PanelWindow {
   property bool contentRevealed: false
 
   onContentReadyChanged: {
+    if (fastReveal) {
+      contentRevealed = contentReady
+      return
+    }
     contentRevealed = false
-    // Resize and scale notifications arrive while Qt is still updating the
-    // window. Reveal on the next turn, once its content layout has caught up.
+    // Hyprland: resize and scale notifications arrive while Qt is still
+    // updating the window. Reveal on the next turn, once its content layout
+    // has caught up.
     if (contentReady) Qt.callLater(function() {
       if (window.contentReady) window.contentRevealed = true
     })

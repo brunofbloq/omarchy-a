@@ -10,14 +10,18 @@ Item {
   property int version: 0
   // Unversioned images cache by path. A caller whose version changes with every
   // new file, as the lock's does, may cache too: the version is in the URL.
+  property bool asynchronous: true
   property bool cached: version === 0
   // A caller that knows the size its screen needs, in physical pixels, sets
   // constrainDecode and decodeSize. The image then waits for that size rather
   // than decoding at the file's native size first.
   property bool constrainDecode: false
   property size decodeSize: Qt.size(0, 0)
+  // Draw from a frame of the image kept in a texture, and unload the image:
+  // a loaded image keeps its decoded pixels in RAM beside its texture.
+  property bool grabbed: false
   readonly property var current: imageLoader.item
-  readonly property bool ready: current ? current.ready : false
+  readonly property bool ready: still.held || (current ? current.ready : false)
   // The file behind path could not be loaded, as when it was deleted.
   readonly property bool failed: current ? current.failed : false
   readonly property bool video: Util.isVideoPath(path)
@@ -25,11 +29,55 @@ Item {
   // that replaces the file behind an unchanged path shows the new pixels.
   readonly property url imageUrl: path && !video ? Util.fileUrl(path) + (version ? "?v=" + version : "") : ""
 
-  Loader {
-    id: imageLoader
-    anchors.fill: parent
-    active: root.path !== "" && !root.video
-    sourceComponent: imageComponent
+  readonly property bool wanted: path !== "" && !video
+
+  // The whole decode, so a turned screen draws from the same frame.
+  Item {
+    id: frame
+    readonly property real cover: root.grabbed && root.decodeSize.width > 0 && root.decodeSize.height > 0
+      ? Math.max(root.width / root.decodeSize.width, root.height / root.decodeSize.height) : 0
+    anchors.centerIn: parent
+    width: cover > 0 ? root.decodeSize.width * cover : root.width
+    height: cover > 0 ? root.decodeSize.height * cover : root.height
+
+    Loader {
+      id: imageLoader
+      anchors.fill: parent
+      active: root.wanted && !still.held
+      sourceComponent: imageComponent
+    }
+  }
+
+  ShaderEffectSource {
+    id: still
+    property bool held: false
+    property int grabs: 0
+    readonly property string key: root.imageUrl + " " + root.decodeSize.width + "x" + root.decodeSize.height
+    onKeyChanged: held = false
+    anchors.fill: frame
+    visible: root.grabbed && root.wanted
+    sourceItem: root.grabbed ? frame : null
+    hideSource: true
+    live: false
+    textureSize: root.constrainDecode ? root.decodeSize : Qt.size(0, 0)
+    function grab() {
+      grabs = 0
+      scheduleUpdate()
+    }
+    // The first report after the image is ready can be of a frame grabbed
+    // before it was: the image goes after the second.
+    onScheduledUpdateCompleted: {
+      if (!root.current || !root.current.ready) return
+      grabs += 1
+      if (grabs < 2) scheduleUpdate()
+      else held = true
+    }
+  }
+
+  // A new scene graph has lost the frame.
+  Connections {
+    target: root.Window.window
+    function onSceneGraphInitialized() { still.held = false }
   }
 
   Component {
@@ -38,12 +86,14 @@ Item {
     Image {
       readonly property bool ready: status === Image.Ready
       readonly property bool failed: status === Image.Error
-      source: !root.constrainDecode || root.decodeSize.width > 0 ? root.imageUrl : ""
+      onReadyChanged: if (ready && root.grabbed) still.grab()
+      source: sourceSize.width > 0 && sourceSize.height > 0 ? root.imageUrl : ""
       fillMode: Image.PreserveAspectCrop
-      asynchronous: true
+      asynchronous: root.asynchronous
+      retainWhileLoading: root.asynchronous
       cache: root.cached
-      sourceSize.width: root.constrainDecode ? root.decodeSize.width : (root.version > 0 ? width : 0)
-      sourceSize.height: root.constrainDecode ? root.decodeSize.height : (root.version > 0 ? height : 0)
+      sourceSize.width: root.constrainDecode ? root.decodeSize.width : Math.ceil(width * Screen.devicePixelRatio)
+      sourceSize.height: root.constrainDecode ? root.decodeSize.height : Math.ceil(height * Screen.devicePixelRatio)
     }
   }
 }

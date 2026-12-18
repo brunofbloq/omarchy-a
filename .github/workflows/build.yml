@@ -7,39 +7,144 @@ on:
   workflow_dispatch:
     inputs:
       hardware_tag:
-        description: Published orchard release supplying the compiled components
+        description: Published orchard build supplying the root's static tools and orchard's producers
         required: true
-        default: v0.2.0
-      hardware_run_id:
-        description: Optional exact orchard run supplying first-release components
-        required: false
+        default: dev
       reuse_run_id:
-        description: Exact prior run supplying unchanged boot and userspace artifacts
+        description: Exact prior run supplying its unchanged boot artwork (the userspace is always built again)
         required: false
+      dev:
+        description: Publish this run as a dev build (from main only)
+        type: boolean
+        default: false
+  # Dev builds: every push to main is a full build published as a dev build,
+  # so a merge
+  # reaches new installs as soon as its build is done. The schedule is the
+  # catch-up for what changes outside this repository: hourly it builds main
+  # again with orchard's newest dev build and the Orchard package repository's
+  # packages when either changed since the last dev build (ci/dev). An hour
+  # keeps a new orchard dev build or package at most an hour from ours,
+  # while a quiet check costs only the orchard job (well under a minute).
+  # Releases (ci/release, docs/releasing.md): a build of main whose
+  # CHANGELOG.md names a version without a tag yet is that release, built
+  # and published by this run; so is a pushed tag. A release is the root
+  # alone: the installer takes kernels, loaders, install tools and board data
+  # from the Orchard build the user chose, so no orchard release is needed.
+  # To build with another orchard, dispatch this workflow with hardware_tag=TAG.
+  schedule:
+    - cron: '23 * * * *'
+# Main: one build running and only the newest waiting. GitHub cancels a waiting
+# run when a newer one joins the group, so a newer push (or the hourly check,
+# which builds main's newest commit anyway) takes an older waiting push's
+# place, while the running build always finishes and publishes. Pull requests:
+# a newer push to the branch cancels the running build of the older one.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
   actions: read
 env:
-  HARDWARE_TAG: ${{ inputs.hardware_tag || 'nightly' }}
-  HARDWARE_ARTIFACT_DIR: ${{ inputs.hardware_run_id != '' && 'out/downloads/hardware' || '' }}
+  HARDWARE_TAG: ${{ inputs.hardware_tag || 'dev' }}
 jobs:
   orchard:
     # The orchard version this run builds with, resolved once for every job:
-    # nightly becomes the newest nightly-YYYYMMDD-COMMIT, a tag stays as it is.
+    # dev becomes orchard's newest dev-YYYYMMDD.HHMM, a tag stays as it is.
+    # And whether this run is a dev build (ci/dev): every push to main is
+    # one; a scheduled run only when this commit, orchard's dev build or the
+    # Orchard package repository differs from what the last dev build was built
+    # from (its latest.json), so a quiet hourly check ends here.
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
+      packages: ${{ steps.packages.outputs.index }}
+      dev: ${{ steps.plan.outputs.dev }}
+      name: ${{ steps.plan.outputs.name }}
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.release.outputs.release }}
+      kind: ${{ steps.release.outputs.kind }}
+      build_version: ${{ steps.stamp.outputs.version }}
+      build_tag: ${{ steps.stamp.outputs.tag }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          # The history and its tags, for the package's version; the files of this commit only.
+          fetch-depth: 0
+          filter: blob:none
+      # Whether this run is a release, and which (ci/release): checked on
+      # every run, so a pull request naming an unusable version fails here.
+      - id: release
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          git tag > "$RUNNER_TEMP/tags"
+          ci/release plan --event "$EVENT" --ref "$GITHUB_REF" --tags "$RUNNER_TEMP/tags" | tee -a "$GITHUB_OUTPUT"
+      # The omarchy-a package's version (release/package.py): this run's
+      # release, or between releases <last release>.r<commits>.g<commit>,
+      # which pacman takes over the last release (the edge channel). Here,
+      # where git has the history: the package job's container has no git.
+      - id: version
+        env:
+          RELEASE: ${{ steps.release.outputs.release }}
+        run: |
+          version=$(OMARCHY_A_VERSION=${RELEASE#v} python3 -m release.package --print-version)
+          echo "omarchy-a $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - id: resolve
         run: |
           tag="$HARDWARE_TAG"
-          if [[ "$tag" == nightly ]]; then
-            tag=$(curl -fsSL --retry 3 https://github.com/OrchardLinux/orchard/releases/download/nightly/latest.json |
+          # The release links none of orchard's files: a dev build serves a release as well.
+          if [[ "$tag" == dev ]]; then
+            tag=$(curl -fsSL --retry 4 --retry-all-errors --retry-delay 5 https://github.com/OrchardLinux/orchard/releases/download/dev/latest.json |
               python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])')
           fi
           echo "orchard $tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      # The image installs Mesa, wlroots, Labwc and the rest from the Orchard
+      # package repository (system/assemble-rootfs): its index changes with
+      # every package published there, so its checksum identifies them all.
+      - id: packages
+        run: |
+          # Into a file first: a failed download must fail the step, not be hashed as nothing.
+          curl -fsSL --retry 4 --retry-all-errors --retry-delay 5 -o orchard.db https://github.com/OrchardLinux/packages/releases/download/repo-aarch64/orchard.db
+          index=$(sha256sum orchard.db | cut -d' ' -f1)
+          echo "Orchard packages $index"
+          echo "index=$index" >> "$GITHUB_OUTPUT"
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          WANTED: ${{ inputs.dev }}
+          ORCHARD_TAG: ${{ steps.resolve.outputs.tag }}
+          PACKAGES: ${{ steps.packages.outputs.index }}
+          RELEASE: ${{ steps.release.outputs.release }}
+        run: |
+          # A release is no dev build: its files name its own tag.
+          if [[ -n "$RELEASE" ]]; then printf '%s\n' dev=false name= | tee -a "$GITHUB_OUTPUT"; exit 0; fi
+          # No earlier dev build, or none that can be read: the run builds one.
+          gh release download dev --pattern latest.json --dir previous 2>/dev/null || true
+          # A further input is one more --input NAME=VALUE here and where it is recorded (the dev job).
+          ci/dev plan --event "$EVENT" --wanted "$WANTED" --commit "$GITHUB_SHA" \
+            --input "orchard=$ORCHARD_TAG" --input "packages=$PACKAGES" \
+            --previous previous/latest.json | tee -a "$GITHUB_OUTPUT"
+      # The version the roots carry and the tag their files are published
+      # under: a release's, a dev build's own name, else a preview of this run.
+      - id: stamp
+        env:
+          RELEASE: ${{ steps.release.outputs.release }}
+          DEV: ${{ steps.plan.outputs.name }}
+        run: |
+          VERSION="preview-$GITHUB_RUN_ID"
+          TAG="v$VERSION"
+          if [[ -n "$RELEASE" ]]; then TAG="$RELEASE"; VERSION="${TAG#v}"; elif [[ -n "$DEV" ]]; then TAG="$DEV"; VERSION="$DEV"; fi
+          printf '%s\n' "version=$VERSION" "tag=$TAG" | tee -a "$GITHUB_OUTPUT"
   test:
+    # Not on a scheduled check without a dev build: nothing changed since these last ran.
+    # They do not depend on the orchard a build would use: a failure to resolve it leaves them running.
+    if: ${{ !cancelled() && (github.event_name != 'schedule' || needs.orchard.outputs.dev == 'true') }}
+    needs: orchard
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -51,27 +156,66 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Validate release tag
-        if: github.ref_type == 'tag'
-        env:
-          TAG: ${{ github.ref_name }}
-        run: '[[ "$TAG" =~ ^v[A-Za-z0-9][A-Za-z0-9._-]*$ ]]'
-      - name: Check release notes
-        if: github.ref_type == 'tag'
-        env:
-          TAG: ${{ github.ref_name }}
-        run: ci/release-notes "$TAG" >/dev/null
       # Tests follow orchard main; builds use the pinned orchard release (ci/dependencies).
       - name: Install orchard main
         run: bash ci/dependencies --tools-only
         env:
           ORCHARD_REF: main
+      # powerd talks to logind through sd-bus; its tests build it with
+      # libsystemd as the package does and run it against a private bus.
+      # apt-get update fails as a whole when any source the runner image lists fails (its
+      # Microsoft repository answered 403 on 2026-12-14); Ubuntu's own lists still update, and
+      # the install says so plainly if libsystemd-dev cannot be had.
+      - run: pkg-config --exists libsystemd || { sudo apt-get update || true; sudo apt-get install -y libsystemd-dev; }
       - run: .venv/bin/python -m unittest discover -s tests -v
-  # Pongo is not built here: releases ship hardware's one Pongo (quiet/pongo.bin).
+        env:
+          OMARCHY_TEST_REQUIRE_SD_BUS: '1'
+  supported-devices:
+    # The README's chips and devices (between its supported markers) follow
+    # orchard main's compatibility table. A warning here, never a failed
+    # build: the README lags the table until the Supported devices workflow
+    # (supported-devices.yml, hourly) proposes the new block in its pull request.
+    if: ${{ needs.orchard.outputs.dev == 'true' || needs.orchard.outputs.release != '' || github.event_name == 'workflow_dispatch' }}
+    needs: orchard
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            README.md
+            ci/supported-devices
+          sparse-checkout-cone-mode: false
+      - run: |
+          python3 ci/supported-devices check ||
+            echo "::warning title=README device list::README.md's supported block differs from orchard's compatibility table; the Supported devices workflow proposes the new block."
+  # The build jobs start beside the tests, not after them: a failed test costs
+  # some building, and nothing is published (release, dev build) unless the
+  # tests passed.
+  artwork-check:
+    # The artwork is drawn on a Mac, and only when boot/ changed: otherwise the
+    # kept result of its last drawing is used, on a Linux runner. An Intel
+    # Mac: GitHub is short of arm64 Mac runners and drops a job that gets none
+    # within 15 minutes; the drawing is the same on either kind.
+    if: needs.orchard.outputs.release != '' || github.event_name == 'workflow_dispatch' || needs.orchard.outputs.dev == 'true'
+    needs: orchard
+    runs-on: ubuntu-24.04
+    outputs:
+      runner: ${{ steps.kept.outputs.cache-hit == 'true' && 'ubuntu-24.04' || 'macos-15-intel' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: kept
+        with:
+          path: out/boot-inputs.tar.gz
+          key: boot-artwork-v1-${{ hashFiles('boot/**') }}
+          lookup-only: true
   artwork:
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-    needs: test
-    runs-on: macos-15
+    if: needs.orchard.outputs.release != '' || github.event_name == 'workflow_dispatch' || needs.orchard.outputs.dev == 'true'
+    needs: [orchard, artwork-check]
+    runs-on: ${{ needs.artwork-check.outputs.runner }}
     timeout-minutes: 30
     steps:
       - name: Reuse unchanged successful outputs
@@ -86,14 +230,33 @@ jobs:
         if: inputs.reuse_run_id == ''
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/cache@v4
         if: inputs.reuse_run_id == ''
+        id: kept
+        with:
+          path: out/boot-inputs.tar.gz
+          key: boot-artwork-v1-${{ hashFiles('boot/**') }}
+      - uses: actions/setup-python@v5
+        if: inputs.reuse_run_id == '' && steps.kept.outputs.cache-hit != 'true'
         with:
           python-version: '3.14'
-      - run: brew install imagemagick librsvg
-        if: inputs.reuse_run_id == ''
+      # Homebrew has no Intel-Mac bottles any more (since September 2026):
+      # `brew install imagemagick librsvg` builds them and their dependencies
+      # from source, for hours. Take conda-forge's prebuilt osx-64 builds; only
+      # magick and rsvg-convert go on PATH, so setup-python's python stays.
+      - name: Install ImageMagick and librsvg (conda-forge)
+        if: inputs.reuse_run_id == '' && steps.kept.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$RUNNER_TEMP" bin/micromamba
+          "$RUNNER_TEMP/bin/micromamba" create -y -q -r "$RUNNER_TEMP/mamba" -p "$RUNNER_TEMP/art" \
+            -c conda-forge imagemagick librsvg
+          mkdir -p "$RUNNER_TEMP/art-bin"
+          ln -s "$RUNNER_TEMP/art/bin/magick" "$RUNNER_TEMP/art/bin/rsvg-convert" "$RUNNER_TEMP/art-bin/"
+          echo "$RUNNER_TEMP/art-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/art-bin/magick" -version
+          "$RUNNER_TEMP/art-bin/rsvg-convert" --version
       - name: Generate the boot artwork, data for orchard's m1n1
-        if: inputs.reuse_run_id == ''
+        if: inputs.reuse_run_id == '' && steps.kept.outputs.cache-hit != 'true'
         run: |
           python boot/generate-logo.py --size 480 --output out/boot/omarchy-logo.h
           python boot/build-artwork --logo-header out/boot/omarchy-logo.h --output out/boot/artwork
@@ -106,11 +269,19 @@ jobs:
           if-no-files-found: error
           retention-days: 2
   userspace:
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-    needs: [test, orchard]
+    # This commit's omarchy-a package and the 64-bit root built from it,
+    # assembled and audited as one release directory, for the publication job.
+    # For a dev build (every push to main), a release or a dispatch. It waits
+    # for the boot artwork (seconds when its kept result is used). The tests
+    # and the 32-bit root (userspace-armv7) build beside it: what publishes
+    # (release, dev build) waits for them.
+    if: >-
+      ${{ !cancelled() && needs.orchard.result == 'success' && needs.artwork.result == 'success'
+      && (needs.orchard.outputs.release != '' || github.event_name == 'workflow_dispatch' || needs.orchard.outputs.dev == 'true') }}
+    needs: [orchard, artwork-check, artwork]
     runs-on: ubuntu-24.04-arm
     container: docker.io/arch4edu/archlinuxarm@sha256:1db43d1af9917db5fd34af3dab64e2b229a21240e81bb765e3d2d3c34739d587
-    timeout-minutes: 180
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -118,151 +289,170 @@ jobs:
       ORCHARD_BUILD_NATIVE: '1'
       ORCHARD_BUILD_ENV_ID: archlinuxarm-1db43d1-desktop-and-system
       HARDWARE_TAG: ${{ needs.orchard.outputs.tag }}
+      # orchard's producers run as commands from this snapshot (ci/dependencies unpacks the release's).
+      ORCHARD_CHECKOUT: ${{ github.workspace }}/.orchard
     steps:
-      - name: Reuse unchanged successful outputs
-        if: inputs.reuse_run_id != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: omarchy-userspace
-          path: out
-          run-id: ${{ inputs.reuse_run_id }}
-          github-token: ${{ github.token }}
       - uses: actions/checkout@v4
-        if: inputs.reuse_run_id == ''
         with:
           persist-credentials: false
       - name: Install the same signed-package toolchains as local builds
-        if: inputs.reuse_run_id == ''
         run: |
           bash desktop/install-toolchain
-          bash desktop/labwc/install-toolchain
           bash system/install-toolchain
-          bash ci/dependencies --tools-only
+          # The root image's own tools (orchard's boot/root-image recipe, run natively here).
+          pacman-download -S --noconfirm --needed e2fsprogs zstd
+          pacman -S --noconfirm --needed e2fsprogs zstd
+          # And orchard's static tools for the root (BusyBox, dropbear).
+          bash ci/dependencies
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          useradd --create-home --uid 2000 builder
-          chown -R builder:builder "$GITHUB_WORKSPACE"
-      - name: Build source components as an unprivileged user
-        if: inputs.reuse_run_id == ''
-        run: |
-          runuser -u builder -- env PATH="$PATH" ORCHARD_BUILD_NATIVE=1 ORCHARD_BUILD_ENV_ID="$ORCHARD_BUILD_ENV_ID" \
-            ORCHARD_CHECKOUT="$GITHUB_WORKSPACE/.orchard" \
-            python desktop/build --output out/desktop
-          runuser -u builder -- env PATH="$PATH" ORCHARD_BUILD_NATIVE=1 ORCHARD_BUILD_ENV_ID="$ORCHARD_BUILD_ENV_ID" \
-            ORCHARD_CHECKOUT="$GITHUB_WORKSPACE/.orchard" \
-            python desktop/build-cursor-helper --output out/cursor
-          runuser -u builder -- env PATH="$PATH" ORCHARD_BUILD_NATIVE=1 ORCHARD_BUILD_ENV_ID="$ORCHARD_BUILD_ENV_ID" \
-            ORCHARD_CHECKOUT="$GITHUB_WORKSPACE/.orchard" \
-            python desktop/build-bluetooth-tools --output out/bluetooth
-          runuser -u builder -- env PATH="$PATH" ORCHARD_BUILD_NATIVE=1 ORCHARD_BUILD_ENV_ID="$ORCHARD_BUILD_ENV_ID" \
-            ORCHARD_CHECKOUT="$GITHUB_WORKSPACE/.orchard" \
-            python desktop/build-labwc --output out/labwc
-      - name: Build the signed Arch root filesystem
-        if: inputs.reuse_run_id == ''
+      # The one package built here: this commit as omarchy-a, with the Orchard
+      # package repository's recipe; the root installs it, and Mesa, wlroots,
+      # Labwc and the rest from [orchard]. It is the image's only: [orchard]
+      # gets omarchy-a when a release moves the recipe to its tag.
+      - name: Build the omarchy-a package of this commit
         env:
-          ORCHARD_CHECKOUT: ${{ github.workspace }}/.orchard
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          RUN_ID: ${{ github.run_id }}
+          VERSION: ${{ needs.orchard.outputs.version }}
         run: |
-          VERSION="preview-$RUN_ID"
-          if [[ "$REF_TYPE" == tag ]]; then VERSION="${REF_NAME#v}"; fi
-          bash system/build-rootfs --desktop out/desktop --release "$VERSION" --output out/base
-          tar -C out -czf out/omarchy-userspace.tar.gz base cursor bluetooth labwc
+          # The package's version: this run's release, or between releases the
+          # one the first job read from git (this checkout has no history).
+          OMARCHY_A_VERSION=$VERSION
+          [[ -n $OMARCHY_A_VERSION ]]
+          export OMARCHY_A_VERSION
+          python -m release.package --output out/package --architecture aarch64
+      - name: Build the signed Arch root filesystem
+        env:
+          VERSION: ${{ needs.orchard.outputs.build_version }}
+        run: |
+          bash system/build-rootfs --package out/package --release "$VERSION" --output out/base
+      # The boot artwork (the artwork job's, a small artifact), beside the root.
+      - uses: actions/download-artifact@v4
+        with:
+          name: omarchy-boot-inputs
+          path: out/downloads
+      - name: Assemble and audit the 64-bit release
+        env:
+          # The root image keeps its owners: as root, directly in this container.
+          ORCHARD_BUILD_ENV_ID: archlinuxarm-1db43d1-root-image
+          VERSION: ${{ needs.orchard.outputs.build_version }}
+        run: |
+          # orchard's snapshot in .orchard is its published source archive and no
+          # repository: git must not take this checkout around it for orchard's.
+          export GIT_CEILING_DIRECTORIES="$GITHUB_WORKSPACE"
+          tar -xzf out/downloads/boot-inputs.tar.gz -C out
+          # The release is the root alone; it carries orchard's static BusyBox and
+          # dropbear (ci/dependencies) for SSH and the USB network of every boot.
+          tools=out/orchard-tools/components/boot
+          python -m release.build --release "$VERSION" \
+            --base out/base/rootfs.tar.gz --base-receipt out/base/rootfs.tar.gz.json \
+            --splash out/boot/artwork/splash --logo out/boot/artwork/logo.bin \
+            --busybox "$tools/busybox" --dropbear "$tools/dropbear" --dropbearkey "$tools/dropbearkey" \
+            --output out/release
+          python -m release.audit out/release/release.toml
+      # What release.publish takes from a release directory, nothing else.
       - uses: actions/upload-artifact@v4
         with:
-          name: omarchy-userspace
-          path: out/omarchy-userspace.tar.gz
+          name: omarchy-release-aarch64
+          path: |
+            out/release/index.toml
+            out/release/release.toml
+            out/release/root.blocks.zst
+            out/release/root.map.json
+            out/release/logo.bin
+            out/release/build-receipt.json
+            out/release/rootfs.json
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
-  assets:
-    needs: [test, orchard, artwork, userspace]
-    env:
-      # orchard's producers run as commands from this snapshot (ci/dependencies clones it).
-      ORCHARD_CHECKOUT: ${{ github.workspace }}/.orchard
-      HARDWARE_TAG: ${{ needs.orchard.outputs.tag }}
-      # The root image keeps its owners: as root, directly on this runner.
-      ORCHARD_BUILD_NATIVE: '1'
-      ORCHARD_BUILD_ENV_ID: ubuntu-24.04-arm-root-image
+  userspace-armv7:
+    # The 32-bit (armv7h) root of the same commit, for the 32-bit boards: built
+    # in Arch Linux ARM's 32-bit environment on an arm64 runner (ci/armv7-container,
+    # ci/build-armv7), beside the 64-bit one.
+    if: >-
+      ${{ !cancelled() && needs.orchard.result == 'success' && needs.artwork.result == 'success'
+      && (needs.orchard.outputs.release != '' || github.event_name == 'workflow_dispatch' || needs.orchard.outputs.dev == 'true') }}
+    needs: [orchard, artwork-check, artwork]
     runs-on: ubuntu-24.04-arm
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-      artifact-metadata: write
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
       - uses: actions/download-artifact@v4
         with:
-          pattern: omarchy-*
+          name: omarchy-boot-inputs
           path: out/downloads
-          merge-multiple: true
-      - run: sudo apt-get update && sudo apt-get install -y zstd
-      - name: Await the exact hardware run without rebuilding components
-        if: inputs.hardware_run_id != ''
+      - name: Build the 32-bit release
         env:
-          GH_TOKEN: ${{ github.token }}
-          HARDWARE_RUN_ID: ${{ inputs.hardware_run_id }}
+          VERSION: ${{ needs.orchard.outputs.build_version }}
+          OMARCHY_A_VERSION: ${{ needs.orchard.outputs.version }}
+          HARDWARE_TAG: ${{ needs.orchard.outputs.tag }}
         run: |
-          [[ "$HARDWARE_RUN_ID" =~ ^[0-9]+$ ]]
-          gh run watch "$HARDWARE_RUN_ID" --repo OrchardLinux/orchard --interval 20 --exit-status
-      - name: Reuse verified first-release components
-        if: inputs.hardware_run_id != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: orchard-release-assets
-          path: out/downloads/hardware
-          repository: OrchardLinux/orchard
-          run-id: ${{ inputs.hardware_run_id }}
-          github-token: ${{ github.token }}
-      - run: bash ci/dependencies
-      - name: Assemble, audit and stage hosted assets
-        env:
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          RUN_ID: ${{ github.run_id }}
-        run: |
-          . .venv/bin/activate
-          tar -xzf out/downloads/omarchy-userspace.tar.gz -C out
           tar -xzf out/downloads/boot-inputs.tar.gz -C out
-          VERSION="preview-$RUN_ID"
-          TAG="v$VERSION"
-          if [[ "$REF_TYPE" == tag ]]; then TAG="$REF_NAME"; VERSION="${TAG#v}"; fi
-          # Every platform's kernel from orchard's bundles; the shared tools are in each.
-          kernels=()
-          for bundle in out/platforms/*/components; do
-            kernels+=(--kernel-dir "$(basename "$(dirname "$bundle")")=$bundle/kernel")
-          done
-          tools=out/platforms/apple-16k/components
-          # What orchard supplies, as the same inputs file a local build gets; with every
-          # component given from the release bundles, nothing is fetched or built.
-          PYTHONPATH="$ORCHARD_CHECKOUT/src" python -m orchard.inputs --output out/inputs.json "${kernels[@]}" \
-            --m1n1 "$tools/quiet/m1n1.bin" --pongo "$tools/quiet/pongo.bin" --tools "$tools/boot"
-          tool() { python -c 'import json, sys; print(json.load(open("out/inputs.json"))["shared"]["tools"][sys.argv[1]])' "$1"; }
-          # A published orchard build's files are linked from the release; a run's own are hosted with it.
-          source=(--orchard-release "$HARDWARE_TAG")
-          if [[ -n "${HARDWARE_ARTIFACT_DIR:-}" && -d "${HARDWARE_ARTIFACT_DIR:-}" ]]; then
-            source=(--inputs out/inputs.json)
-          fi
-          python -m release.build --release "$VERSION" "${source[@]}" \
-            --base out/base/rootfs.tar.gz --base-receipt out/base/rootfs.tar.gz.json \
-            --splash out/boot/artwork/splash --logo out/boot/artwork/logo.bin \
-            --busybox "$(tool busybox)" --dropbear "$(tool dropbear)" --dropbearkey "$(tool dropbearkey)" \
-            --cursor-tools out/cursor --bluetooth-tools out/bluetooth --labwc-tools out/labwc \
-            --output out/release
-          python -m release.audit out/release/release.toml
-          python -m orchard.manifests --verify-local out/release/index.toml
-          # The installer: install.sh and orchard-install.pyz with orchard's launch loaders.
-          python -m orchard.installer release out/release \
-            --pongo "$tools/quiet/pongo.bin" --m1n1 "$tools/quiet/m1n1.bin"
-          python -m release.publish --tag "$TAG" --release-dir out/release --output out/publication
+          ci/armv7-container -e VERSION -e OMARCHY_A_VERSION -e HARDWARE_TAG -- bash ci/build-armv7
+          # The container built as root, with private modes: the runner's user uploads the release.
+          sudo chown -R "$(id -u):$(id -g)" out/release-armv7
+          chmod -R u+rwX out/release-armv7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omarchy-release-armv7
+          path: |
+            out/release-armv7/index.toml
+            out/release-armv7/release.toml
+            out/release-armv7/root.blocks.zst
+            out/release-armv7/root.map.json
+            out/release-armv7/build-receipt.json
+            out/release-armv7/rootfs.json
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+  publication:
+    # Both roots staged as one hosted release (release.publish: the 64-bit
+    # root as [release], the 32-bit one as [releases.armv7]), with install.sh,
+    # the source archive, checksums and the build attestation.
+    if: ${{ !cancelled() && needs.userspace.result == 'success' && needs.userspace-armv7.result == 'success' }}
+    needs: [orchard, userspace, userspace-armv7]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: omarchy-release-aarch64
+          path: out/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: omarchy-release-armv7
+          path: out/release-armv7
+      - name: Stage hosted assets
+        env:
+          RELEASE: ${{ needs.orchard.outputs.release }}
+          DEV: ${{ needs.orchard.outputs.name }}
+          TAG: ${{ needs.orchard.outputs.build_tag }}
+        run: |
+          python3 -m release.publish --tag "$TAG" --release-dir out/release --release-dir out/release-armv7 --output out/publication
+          # install.sh: tools' script for a distribution, for Omarchy A. It installs
+          # the Orchard app with Omarchy A chosen (--cli: in this terminal); a
+          # dev build's offers Omarchy A's dev channel. Nothing is stamped.
+          tools=https://github.com/OrchardLinux/tools/releases/latest/download
+          timeout 60 curl -fsSL --retry 4 --retry-all-errors --retry-delay 5 -o out/distribution-install.sh "$tools/distribution-install.sh"
+          channel=
+          [[ -z "$RELEASE" && -n "$DEV" ]] && channel=' --channel edge'
+          sed -e 's/@SYSTEM@/omarchy-a/' -e "s/--system \"\$SYSTEM\"/--system \"\$SYSTEM\"$channel/" \
+            out/distribution-install.sh > out/publication/install.sh
+          grep -q '^SYSTEM=omarchy-a$' out/publication/install.sh
+          sh -n out/publication/install.sh
           cp out/release/rootfs.json out/release/build-receipt.json out/publication/
+          cp out/release-armv7/rootfs.json out/publication/rootfs-armv7.json
+          cp out/release-armv7/build-receipt.json out/publication/build-receipt-armv7.json
           git archive --format=tar.gz -o out/publication/omarchy-linux-source.tar.gz HEAD
           (cd out/publication && sha256sum ./* > ../SHA256SUMS && mv ../SHA256SUMS .)
       - name: Attest public build
@@ -283,13 +473,40 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
-  draft:
-    if: github.ref_type == 'tag'
-    needs: assets
+  release:
+    # The release (ci/release): this run's own files, published as the latest
+    # release under its tag, with its CHANGELOG notes; no second build. A
+    # release of main tags this commit. Only when every job before it
+    # succeeded: a skipped, failed or timed-out one fails the release, and
+    # nothing partial is published (gh uploads every file to a draft first
+    # and publishes it only once all are there).
+    if: ${{ !cancelled() && needs.orchard.outputs.release != '' }}
+    needs: [orchard, test, artwork-check, artwork, userspace, userspace-armv7, publication]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
+      attestations: read
+    # One release at a time: a second run for the same version finds its tag.
+    concurrency:
+      group: omarchy-a-release
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.orchard.outputs.release }}
+      KIND: ${{ needs.orchard.outputs.kind }}
+      ORCHARD_TAG: ${{ needs.orchard.outputs.tag }}
     steps:
+      - name: Require every job before to have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          failed=$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"' <<<"$NEEDS")
+          if [[ -n $failed ]]; then
+            echo "::error::$TAG is not released; these jobs did not succeed: ${failed//$'\n'/, }"
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with:
           name: omarchy-release-assets
@@ -300,17 +517,108 @@ jobs:
           path: source
           sparse-checkout: |
             CHANGELOG.md
-            ci/release-notes
+            ci/release
           sparse-checkout-cone-mode: false
-      - name: Create draft release
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+      - name: Verify the checksums and the build attestation
         run: |
-          { (cd source && ci/release-notes "$TAG")
-            printf '\n---\n\n%s\n' 'Experimental image: automatic tablet login and unrestricted passwordless sudo; no local access protection. Automated checks do not qualify hardware. Publish compatible shared-launcher assets before announcing launch support.'
-          } > notes.md
-          gh release create "$TAG" assets/* --draft --verify-tag --title "$TAG" \
-            --notes-file notes.md
+          (cd assets && sha256sum --check --strict SHA256SUMS)
+          # A public build is attested (the userspace job); its bundle is among the assets.
+          if [[ -f assets/omarchy-a-build.sigstore.jsonl ]]; then gh attestation verify assets/SHA256SUMS --repo "$GH_REPO"; fi
+      - name: Publish the release
+        id: publish
+        run: |
+          (cd source && ci/release notes --tag "$TAG" --orchard "$ORCHARD_TAG") > notes.md
+          if [[ "$KIND" == tag ]]; then
+            gh release create "$TAG" assets/* --verify-tag --latest --title "$TAG" --notes-file notes.md
+          else
+            # A run of an earlier commit may have released this version meanwhile.
+            if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+              echo "::notice::$TAG is released already, by an earlier commit's run; nothing to do."
+              exit 0
+            fi
+            gh release create "$TAG" assets/* --target "$GITHUB_SHA" --latest --title "$TAG" --notes-file notes.md
+          fi
+          echo "Released $TAG: https://github.com/$GH_REPO/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+  dev:
+    # Every dev build is its own pre-release, dev-YYYYMMDD.HHMM (UTC), with
+    # everything a release has; the release `dev` points at the newest
+    # (latest.json, with what it was built from) and carries its install.sh,
+    # so one address always installs the newest. Dev builds older than 7 days
+    # go, the newest always stays. GitHub's
+    # "latest" release (the README's install command) never is a pre-release.
+    if: needs.orchard.outputs.dev == 'true' && github.ref == 'refs/heads/main'
+    needs: [orchard, test, userspace, userspace-armv7, publication]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      attestations: read
+    concurrency:
+      group: omarchy-a-dev
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: omarchy-release-assets
+          path: assets
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: source
+          sparse-checkout: ci/dev
+          sparse-checkout-cone-mode: false
+      - name: Publish the dev build and point dev at it
+        env:
+          NAME: ${{ needs.orchard.outputs.name }}
+          ORCHARD_TAG: ${{ needs.orchard.outputs.tag }}
+          PACKAGES: ${{ needs.orchard.outputs.packages }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          (cd assets && sha256sum --check --strict SHA256SUMS)
+          # A public build is attested (the userspace job); its bundle is among the assets.
+          if [[ -f assets/omarchy-a-build.sigstore.jsonl ]]; then gh attestation verify assets/SHA256SUMS --repo "$GH_REPO"; fi
+          # GitHub refuses this job's token a new tag on a commit whose workflows
+          # differ from main's (HTTP 403): main moved on with a workflow change
+          # while this run built. The newer commit's run publishes the newer build.
+          moved=$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...main" \
+            --jq '[.files[]?.filename | select(startswith(".github/workflows/"))] | length')
+          if [[ $moved != 0 ]]; then
+            echo "::notice::$NAME is not published: main has changed its workflows since $GITHUB_SHA; the newer commit's run publishes the newer dev build."
+            exit 0
+          fi
+          source/ci/dev record --name "$NAME" --commit "$GITHUB_SHA" --run-id "$RUN_ID" \
+            --input "orchard=$ORCHARD_TAG" --input "packages=$PACKAGES" > assets/dev.json
+          base="https://github.com/$GH_REPO/releases/download"
+          printf '%s\n' "omarchy-a main $GITHUB_SHA with orchard $ORCHARD_TAG (run $RUN_ID). A dev build, not a release; kept 7 days." \
+            '' "Install: \`curl -fsSL $base/$NAME/install.sh | sh\`" > notes.md
+          # A rerun within the same minute replaces that build.
+          gh release delete "$NAME" --cleanup-tag --yes 2>/dev/null || true
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$NAME" -f sha="$GITHUB_SHA" >/dev/null
+          gh release create "$NAME" assets/* --prerelease --verify-tag --latest=false --title "$NAME" --notes-file notes.md
+          # The pointer, tagged at the same commit; its install.sh is the dev
+          # build's own, which fetches and checks that build's installer.
+          mkdir pointer
+          cp assets/dev.json pointer/latest.json
+          cp assets/install.sh pointer/
+          # `nightly`, the same pointer, is for the Orchard apps released before
+          # tools read dev: their Edge channel reads nightly/latest.json (an app
+          # takes a newer release at its next start). Remove it two weeks after
+          # that tools release.
+          for pointer in dev nightly; do
+            printf '%s\n' "Points at the newest dev build, $NAME (latest.json): omarchy-a main with orchard's newest dev build." \
+              '' "Install it: \`curl -fsSL $base/$pointer/install.sh | sh\`" > pointer-notes.md
+            gh release delete "$pointer" --cleanup-tag --yes 2>/dev/null || true
+            # A tag left without its release would make the next line fail.
+            gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$pointer" 2>/dev/null || true
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$pointer" -f sha="$GITHUB_SHA" >/dev/null
+            gh release create "$pointer" pointer/* --prerelease --verify-tag --latest=false --title "$pointer → $NAME" \
+              --notes-file pointer-notes.md
+          done
+          echo "$base/dev/install.sh" >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove dev builds older than 7 days
+        run: |
+          gh release list --limit 1000 --json tagName --jq '.[].tagName' | source/ci/dev expired --keep-days 7 |
+            while read -r tag; do gh release delete "$tag" --cleanup-tag --yes; done

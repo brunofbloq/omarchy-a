@@ -1,4 +1,5 @@
 import QtQuick
+import qs.Ui
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Pam
@@ -20,9 +21,31 @@ Item {
 
   property bool lockRequested: false
   property bool pendingSessionLock: false
+  // Session lock attempts Quickshell refused in a row (requestSessionLock).
+  property int sessionLockRefusals: 0
   property bool authenticatingPassword: false
   property bool fingerprintAuthenticating: false
   property bool passwordPamConfigured: false
+  // Orchard: greetd logs the tablet in without a prompt and the session starts
+  // locked (arch-ipad-login-session sets OMARCHY_START_LOCKED). The lock is
+  // taken as soon as its PIN check is known; Labwc's startup cover lifts only
+  // once the lock is drawn, so nothing of the desktop is seen before the PIN.
+  // Without a PIN check the lock cannot be taken and the cover stays: closed,
+  // never open.
+  readonly property bool startLocked: Quickshell.env("OMARCHY_START_LOCKED") === "1"
+  property bool startLockTaken: false
+  property bool startupLifted: false
+  // Orchard: the lock a new install first starts with stays lit for ten minutes,
+  // so the first sight of the system is not a panel going dark after 30 s. It
+  // lasts until the first unlock, which leaves a mark in the state directory.
+  readonly property string firstLockMark: stateHome + "/omarchy/first-lock-done"
+  readonly property int firstLockMs: 600000
+  property bool firstLock: false
+  onFirstLockChanged: if (firstLock && lockRequested) armBlankTimer()
+  readonly property var idleService: shell ? shell.firstPartyServiceFor("omarchy.idle") : null
+  readonly property bool stayAwake: idleService ? idleService.stayAwake === true : false
+  readonly property var notificationService: shell ? shell.firstPartyServiceFor("omarchy.notifications") : null
+  readonly property bool focusMode: notificationService ? notificationService.doNotDisturb === true : false
   property bool fingerprintConfigured: false
   property int fingerprintUnreachedStreak: 0
   property bool fingerprintAttemptReachedDevice: false
@@ -50,26 +73,59 @@ Item {
   property string pendingPassword: ""
   property string failureMessage: ""
   property int failedAttempts: 0
+  // One PIN attempt counts once: its PamContext can signal both onError and
+  // onCompleted for the same failure (as the fingerprint path notes).
+  property bool passwordAttemptOpen: false
   property string backgroundPath: ""
   property string videoPosterPath: ""
-  property int backgroundVersion: 0
   // The wallpaper file's mtime and size. The lock caches its wallpaper by
   // version, so a file overwritten in place must bump the version too.
   property string backgroundSignature: ""
   property string lastEvent: "init"
   property string lastEventAt: ""
-  property bool displaysBlank: false
-  // displaysBlank tracks what the lock asked for; Hyprland reports what each
-  // panel actually did. While a video is on show the two are reconciled, so a
-  // blank that failed keeps playing and a panel woken behind the lock's back
-  // (a resume that kept the same outputs) resumes instead of freezing.
-  property var monitorDpms: ({})
-  property bool monitorDpmsKnown: false
   readonly property bool videoBackground: Util.isVideoPath(backgroundPath)
   property bool strandedLock: false
   property bool strandedLockResolved: false
 
   readonly property bool locked: lockRequested || sessionLock.locked || sessionLock.secure
+
+  // A reload (a shell file changed: an update of the package) destroys the
+  // session lock without unlocking it, which the compositor takes for a
+  // protocol error: it disconnects the shell and the session stays locked with
+  // nothing to unlock it (Labwc; Hyprland shows its crashed-lock fallback).
+  // So the shell does not watch its files while locked, and reloads once
+  // after the unlock if any of them changed meanwhile.
+  readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || "/tmp"
+  readonly property string reloadStampPath: runtimeDir + "/omarchy-shell-reload-stamp"
+  property bool reloadsHeld: false
+  onLockedChanged: holdReloads(locked)
+
+  function holdReloads(hold) {
+    if (hold === reloadsHeld) return
+    reloadsHeld = hold
+    Quickshell.watchFiles = !hold
+    if (hold) reloadStamp.running = true
+    else changedWhileLocked.running = true
+  }
+
+  Process {
+    id: reloadStamp
+    command: ["sh", "-c", ": > \"$1\"", "sh", root.reloadStampPath]
+  }
+
+  Process {
+    id: changedWhileLocked
+    // ctime: a package's files keep their build-time mtime when installed.
+    command: ["sh", "-c", "[ -e \"$2\" ] && find \"$1\" -cnewer \"$2\" -print -quit 2>/dev/null", "sh", Quickshell.shellDir, root.reloadStampPath]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (String(text || "").trim() === "" || root.currentlyLocked()) return
+        root.logEvent("reload: shell files changed while locked")
+        Quickshell.reload(false)
+      }
+    }
+  }
 
   // Decisions read the lock state afresh. A property binding that missed a change
   // notification once reported locked after an unlock, and a lock request before
@@ -78,8 +134,6 @@ Item {
     return lockRequested || sessionLock.locked || sessionLock.secure
   }
   readonly property bool authenticating: authenticatingPassword || fingerprintAuthenticating
-  readonly property var batteryService: shell && shell.services ? shell.firstPartyServiceFor("omarchy.battery") : null
-  readonly property bool powerSaverActive: batteryService ? batteryService.powerSaverOnBattery : false
   // A prompt clears the unavailable notice before the attempt finishes.
   readonly property bool fingerprintUnavailable: FingerprintModel.isUnavailable(fingerprintProbeStreak) || (fingerprintConfigured && (!fingerprintAttemptReachedDevice || fingerprintAttemptFastError) && FingerprintModel.isUnavailable(fingerprintUnreachedStreak))
 
@@ -99,27 +153,70 @@ Item {
     return realScreenCount() > 0
   }
 
+  // Asked of the compositor at once, on the next turn of the event loop:
+  // omarchy-powerd holds every input device and keeps the panel dark until
+  // the lock holds, so each moment here is a moment the tablet takes no input.
+  // (A fixed 500 ms wait came before every lock, with no reason recorded; a
+  // screen that is missing or in flux is waited for below, and a refusal is
+  // asked again.)
   function queueSessionLock() {
     pendingSessionLock = true
-    if (!sessionLockStabilizeTimer.running) logEvent("lock-pending: screen-stabilizing")
-    sessionLockStabilizeTimer.restart()
+    sessionLockRefusals = 0
+    pendingSessionLockTimer.interval = pendingSessionLockTimer.screenMs
     if (!pendingSessionLockTimer.running) pendingSessionLockTimer.start()
+    Qt.callLater(root.requestSessionLock)
   }
 
   function requestSessionLock() {
     if (!lockRequested || sessionLock.locked || sessionLock.secure) return
-    if (sessionLockStabilizeTimer.running) return
 
     if (!hasRealScreen()) {
       if (!pendingSessionLock || lastEvent !== "lock-pending: no-real-screen") logEvent("lock-pending: no-real-screen")
       pendingSessionLock = true
+      pendingSessionLockTimer.interval = pendingSessionLockTimer.screenMs
       if (!pendingSessionLockTimer.running) pendingSessionLockTimer.start()
       return
     }
 
-    pendingSessionLock = false
-    pendingSessionLockTimer.stop()
     sessionLock.locked = true
+    // Quickshell takes the lock at once or not at all. When it cannot (no
+    // ext-session-lock global yet, no lock surface, another lock of this
+    // process still held) it logs why and gives up without lockStateChanged,
+    // so nothing else would ever ask again: the request stayed with no lock
+    // and no lock screen while status said locked, and every later lock
+    // (powerd's included) took it for one in progress and failed waiting for
+    // "secure". Read the answer back and keep asking until it holds.
+    if (sessionLock.locked) {
+      pendingSessionLock = false
+      pendingSessionLockTimer.stop()
+      sessionLockRefusals = 0
+      return
+    }
+    sessionLockRefusals += 1
+    // Quickshell logs each refusal itself; keep this log to the first ones.
+    if (sessionLockRefusals <= 3 || sessionLockRefusals % 30 === 0) logEvent("lock-pending: refused attempt=" + sessionLockRefusals)
+    pendingSessionLock = true
+    pendingSessionLockTimer.interval = pendingSessionLockTimer.refusedMs
+    if (!pendingSessionLockTimer.running) pendingSessionLockTimer.start()
+  }
+
+  // A lock asked for again while the earlier request has no session lock yet:
+  // try now instead of taking the earlier request for done.
+  function retrySessionLock() {
+    if (!lockRequested || sessionLock.locked || sessionLock.secure) return
+    pendingSessionLock = true
+    if (!pendingSessionLockTimer.running) pendingSessionLockTimer.start()
+    requestSessionLock()
+  }
+
+  // What the lock really is: "unlocked"; "requested" (no session lock yet, the
+  // desktop can still be seen); "locking" (asked of the compositor, not yet
+  // confirmed); "secure" (the compositor hides the session).
+  function lockState() {
+    if (sessionLock.secure) return "secure"
+    if (sessionLock.locked) return "locking"
+    if (lockRequested) return "requested"
+    return "unlocked"
   }
 
   // ext-session-lock outlives its client, and a restart carries no lock over, so
@@ -137,6 +234,10 @@ Item {
       return
     }
 
+    if (!Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE")) {
+      strandedLockResolved = true
+      return
+    }
     strandedLockCheckProc.running = true
   }
 
@@ -148,8 +249,23 @@ Item {
     beginLock()
   }
 
+  // Watch the link and its current target, including an overwrite in place.
+  // Never preload the wallpaper into a FileView just to watch its metadata.
+  FileView {
+    path: root.stateHome + "/omarchy/current"
+    preload: false
+    watchChanges: true
+    onFileChanged: { reload(); root.refreshBackground() }
+  }
+  FileView {
+    path: root.backgroundPath
+    preload: false
+    watchChanges: true
+    onFileChanged: { reload(); root.refreshBackground() }
+  }
   function refreshBackground() {
-    if (!readlinkProc.running) readlinkProc.running = true
+    if (readlinkProc.running) readlinkProc.pending = true
+    else readlinkProc.running = true
   }
 
   function refreshPoster() {
@@ -163,7 +279,20 @@ Item {
   }
 
   function refreshFingerprintStatus() {
-    if (!fingerprintCheckProc.running) fingerprintCheckProc.running = true
+    fingerprintConfig.reload()
+    fingerprintConfig.text()
+  }
+  FileView {
+    id: fingerprintConfig
+    path: "/etc/pam.d/omarchy-lock-fingerprint"
+    printErrors: false
+    preload: false
+    // An enrollment change can happen outside the shell. Only ask fprintd
+    // on machines configured to use it.
+    onLoaded: if (!fingerprintCheckProc.running) fingerprintCheckProc.running = true
+    onLoadFailed: function(error) {
+      root.applyFingerprintProbe(error === FileViewError.FileNotFound ? "no" : "")
+    }
   }
 
   // Only definitive enrollment results may disable authentication.
@@ -236,7 +365,6 @@ Item {
     queueSessionLock()
 
     Qt.callLater(function() {
-      root.refreshBackground()
       root.refreshFingerprintStatus()
     })
 
@@ -248,16 +376,22 @@ Item {
 
     lockRequested = false
     pendingSessionLock = false
-    sessionLockStabilizeTimer.stop()
     pendingSessionLockTimer.stop()
     resetAuthenticationState()
     idleBlankTimer.stop()
     sessionLock.locked = false
     logEvent("unlocked")
+    if (firstLock) {
+      firstLock = false
+      firstLockDone.running = true
+    }
+    if (!unlockedProcess.running) unlockedProcess.running = true
     runWake()
   }
 
-  function armBlankTimer() {
+  function armBlankTimer(delayMs) {
+    var interval = delayMs || idleBlankTimer.idleMs
+    idleBlankTimer.interval = firstLock ? Math.max(interval, firstLockMs) : interval
     idleBlankTimer.armedAt = Date.now()
     idleBlankTimer.restart()
   }
@@ -270,8 +404,6 @@ Item {
   }
 
   function runWake() {
-    root.displaysBlank = false
-    root.monitorDpmsKnown = false
     if (!wakeProcess.running) wakeProcess.running = true
     if (lockRequested) armBlankTimer()
     resumeFingerprint()
@@ -366,34 +498,8 @@ Item {
   }
 
   function runBlank() {
-    root.displaysBlank = true
-    root.monitorDpmsKnown = false
     pauseFingerprint()
     if (!blankProcess.running) blankProcess.running = true
-  }
-
-  function screenBlank(screenName) {
-    var name = String(screenName || "")
-    if (!monitorDpmsKnown || !(name in monitorDpms)) return displaysBlank
-    return !monitorDpms[name]
-  }
-
-  function applyMonitorDpms(text) {
-    var monitors
-    try {
-      monitors = JSON.parse(String(text || ""))
-    } catch (error) {
-      return
-    }
-    if (!Array.isArray(monitors)) return
-
-    var dpms = {}
-    for (var i = 0; i < monitors.length; i++) {
-      var monitor = monitors[i]
-      if (monitor && monitor.name && !monitor.disabled) dpms[String(monitor.name)] = !!monitor.dpmsStatus
-    }
-    monitorDpms = dpms
-    monitorDpmsKnown = true
   }
 
   function submitPassword(value) {
@@ -404,6 +510,7 @@ Item {
     pendingPassword = password
     failureMessage = ""
     authenticatingPassword = true
+    passwordAttemptOpen = true
 
     if (!passwordPam.start()) {
       handlePasswordFailure()
@@ -419,7 +526,8 @@ Item {
   }
 
   function handlePasswordFailure() {
-    if (!lockRequested) return
+    if (!lockRequested || !passwordAttemptOpen) return
+    passwordAttemptOpen = false
 
     authenticatingPassword = false
     enteredPassword = ""
@@ -515,7 +623,6 @@ Item {
       root.logEvent("secure=" + secure)
       if (secure) {
         root.pendingSessionLock = false
-        sessionLockStabilizeTimer.stop()
         pendingSessionLockTimer.stop()
         root.startFingerprint()
       }
@@ -526,14 +633,12 @@ Item {
 
       if (locked) {
         root.pendingSessionLock = false
-        sessionLockStabilizeTimer.stop()
         pendingSessionLockTimer.stop()
       }
 
       if (!locked && root.lockRequested) {
         root.lockRequested = false
         root.pendingSessionLock = false
-        sessionLockStabilizeTimer.stop()
         pendingSessionLockTimer.stop()
         root.resetAuthenticationState()
         root.runWake()
@@ -551,9 +656,11 @@ Item {
       LockView {
         id: lockView
         anchors.fill: parent
+        panelScreen: lockSurface.screen
         backgroundPath: root.backgroundPath
         videoPosterPath: root.videoPosterPath
-        backgroundVersion: root.backgroundVersion
+        backgroundVersion: Wallpaper.revision
+        nativeWallpaperSize: root.lockWallpaperSize
         fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
         fingerprintUnavailable: root.fingerprintUnavailable
         authenticatingPassword: root.authenticatingPassword
@@ -561,19 +668,30 @@ Item {
         failedAttempts: root.failedAttempts
         inputEnabled: root.lockRequested
         loadBackground: root.locked
-        displaysBlank: root.screenBlank(lockSurface.screen ? lockSurface.screen.name : "")
-        powerSaverActive: root.powerSaverActive
         passwordText: root.enteredPassword
+        stayAwake: root.stayAwake
+        focusMode: root.focusMode
         onPasswordTextEdited: function(password) { root.enteredPassword = password }
         onSubmitPassword: function(password) { root.submitPassword(password) }
         onClearFailureRequested: root.failureMessage = ""
         onWakeRequested: root.runInputWake()
       }
 
+      // At session start: the lock is secure and its wallpaper drawn; a few
+      // frames on, the startup cover lifts onto it.
+      property int shownFrames: 0
+      FrameAnimation {
+        running: root.startLocked && !root.startupLifted && sessionLock.secure && lockView.backgroundDrawn
+        onTriggered: {
+          lockSurface.shownFrames += 1
+          if (lockSurface.shownFrames >= 3) root.liftStartup()
+        }
+      }
     }
   }
 
-  PanelWindow {
+  OnDemandLoader { id: windowLoader; requested: root.previewVisible; sourceComponent: windowComponent }
+  property Component windowComponent: PanelWindow {
     id: previewWindow
     // Right-to-left languages read this window mirrored.
     Binding { target: previewWindow.contentItem; property: "LayoutMirroring.enabled"; value: Commons.I18n.rightToLeft }
@@ -589,9 +707,11 @@ Item {
 
     LockView {
       anchors.fill: parent
+      panelScreen: previewWindow.screen
       backgroundPath: root.backgroundPath
       videoPosterPath: root.videoPosterPath
-      backgroundVersion: root.backgroundVersion
+      backgroundVersion: Wallpaper.revision
+      nativeWallpaperSize: root.lockWallpaperSize
       fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
       fingerprintUnavailable: root.fingerprintUnavailable
       authenticatingPassword: false
@@ -599,8 +719,9 @@ Item {
       failedAttempts: 0
       inputEnabled: false
       loadBackground: root.previewVisible
-      powerSaverActive: root.powerSaverActive
       passwordText: ""
+      stayAwake: root.stayAwake
+      focusMode: root.focusMode
     }
 
     MouseArea {
@@ -623,8 +744,10 @@ Item {
       root.pendingPassword = ""
 
       if (!root.lockRequested) return
-      if (result === PamResult.Success) root.finishUnlock()
-      else root.handlePasswordFailure()
+      if (result === PamResult.Success) {
+        root.passwordAttemptOpen = false
+        root.finishUnlock()
+      } else root.handlePasswordFailure()
     }
 
     onError: function(error) {
@@ -650,31 +773,12 @@ Item {
     }
   }
 
-  // The lock only starts decoding its wallpaper once locked, and a machine
-  // suspending right after locking froze that decode partway: waking showed
-  // the password field on a bare background, then the wallpaper popped in.
-  // Keep each screen's lock wallpaper decoded in the image cache ahead of
-  // time, as the lock view requests it (same URL, the screen's logical size,
-  // PreserveAspectCrop), so the lock draws it on its first frame.
   readonly property string lockWallpaperPath: videoBackground ? videoPosterPath : backgroundPath
-  readonly property string lockWallpaperUrl: lockWallpaperPath && !Util.isVideoPath(lockWallpaperPath)
-    ? Util.fileUrl(lockWallpaperPath) + (backgroundVersion ? "?v=" + backgroundVersion : "")
-    : ""
-
-  Variants {
-    model: Quickshell.screens
-
-    Image {
-      required property var modelData
-      visible: false
-      source: root.lockWallpaperUrl
-      sourceSize.width: modelData.width
-      sourceSize.height: modelData.height
-      fillMode: Image.PreserveAspectCrop
-      asynchronous: true
-      cache: true
-    }
-  }
+  readonly property var backgroundService: shell ? shell.firstPartyServiceFor("omarchy.background") : null
+  readonly property var lockWallpaperSize: backgroundService && backgroundService.nativeSizes
+    ? backgroundService.nativeSizes[lockWallpaperPath] : null
+  // Looks the screen-sized copy up before the lock asks for it, so its first frame has the wallpaper.
+  readonly property string lockWallpaperFile: Wallpaper.display(lockWallpaperPath)
 
   Timer {
     id: fingerprintRetryTimer
@@ -716,7 +820,7 @@ Item {
         stop()
         root.fingerprintSleptWhilePaused = true
         root.resumeFingerprint()
-        root.armBlankTimer()
+        root.armBlankTimer(idleBlankTimer.resumeMs)
       } else if (slept || !root.fingerprintPaused || --ticksLeft <= 0) {
         stop()
       }
@@ -732,6 +836,8 @@ Item {
 
   Process {
     id: readlinkProc
+    property bool pending: false
+    onExited: if (pending) { pending = false; Qt.callLater(root.refreshBackground) }
     command: ["bash", "-c", "path=$(readlink -f -- \"$1\") && printf '%s\\n%s\\n' \"$path\" \"$(stat -Lc %Y:%s -- \"$path\" 2>/dev/null)\"", "_", root.currentBackgroundLink]
     stdout: StdioCollector {
       waitForEnd: true
@@ -743,10 +849,10 @@ Item {
           root.videoPosterPath = ""
           root.backgroundPath = next
           root.backgroundSignature = signature
-          root.backgroundVersion += 1
+          Wallpaper.revision++
         } else if (signature !== root.backgroundSignature) {
           root.backgroundSignature = signature
-          root.backgroundVersion += 1
+          Wallpaper.revision++
         }
         root.refreshPoster()
       }
@@ -807,43 +913,30 @@ Item {
   }
 
   Process {
+    id: unlockedProcess
+    // omarchy-powerd: USB devices plugged in from now on are enabled again.
+    command: ["/usr/libexec/omarchy-powerctl", "unlocked"]
+  }
+
+  Process {
     id: wakeProcess
-    command: ["bash", "-c", Quickshell.env("OMARCHY_TOUCH_MODE") === "1" ? "/usr/libexec/omarchy-powerctl wake" : "omarchy-system-wake"]
+    command: Quickshell.env("OMARCHY_TOUCH_MODE") === "1" ? ["/usr/libexec/omarchy-powerctl", "wake"] : ["omarchy-system-wake"]
   }
 
   Process {
     id: blankProcess
-    command: ["bash", "-c", Quickshell.env("OMARCHY_TOUCH_MODE") === "1" ? "/usr/libexec/omarchy-powerctl idle" : "omarchy-brightness-keyboard off; omarchy-brightness-display off"]
-  }
-
-  // Quickshell exposes no DPMS signal, so the panel state is polled while a
-  // video is the locked wallpaper. A wake or blank request drops the last
-  // answer, so its optimistic state applies until the next poll confirms it.
-  Process {
-    id: monitorDpmsProcess
-    command: ["hyprctl", "monitors", "-j"]
-    stdout: StdioCollector {
-      onStreamFinished: root.applyMonitorDpms(text)
-    }
-  }
-
-  Timer {
-    id: monitorDpmsTimer
-    interval: 3000
-    repeat: true
-    triggeredOnStart: true
-    running: root.locked && root.videoBackground
-    onTriggered: {
-      if (!monitorDpmsProcess.running) monitorDpmsProcess.running = true
-    }
-    onRunningChanged: {
-      if (!running) root.monitorDpmsKnown = false
-    }
+    command: Quickshell.env("OMARCHY_TOUCH_MODE") === "1" ? ["/usr/libexec/omarchy-powerctl", "idle"] : ["bash", "-c", "omarchy-brightness-keyboard off; omarchy-brightness-display off"]
   }
 
   Timer {
     id: idleBlankTimer
-    interval: Quickshell.env("OMARCHY_TOUCH_MODE") === "1" ? 30000 : 5000
+    // Orchard: a tablet lock stays lit for 30 s before the panel darkens.
+    readonly property int idleMs: Quickshell.env("OMARCHY_TOUCH_MODE") === "1" ? 30000 : 5000
+    // A resume reaches this as soon as the kernel thaws, seconds before the
+    // panel lights (on NVIDIA it waits out a VT switch and a modeset), so the
+    // idle run-up blanked the lock just as it appeared.
+    readonly property int resumeMs: Math.max(idleMs, 15000)
+    interval: idleMs
     repeat: false
     property double armedAt: 0
     onTriggered: {
@@ -851,7 +944,7 @@ Item {
       // blank the freshly woken unlock screen under the user. Wall-clock time
       // exposes the gap: take a fresh run-up instead of blanking.
       if (Date.now() - armedAt > interval + 2000) {
-        root.armBlankTimer()
+        root.armBlankTimer(resumeMs)
         return
       }
       // Only a password check in flight should hold the display up. The
@@ -861,16 +954,28 @@ Item {
     }
   }
 
+  // omarchy-powerd's own idle timer would darken the first lock after the
+  // desktop's idle timeout; it is held off while the first lock lasts, which
+  // then blanks after its ten minutes (idleBlankTimer).
   Timer {
-    id: sessionLockStabilizeTimer
-    interval: 500
-    repeat: false
-    onTriggered: root.requestSessionLock()
+    interval: 60000
+    repeat: true
+    triggeredOnStart: true
+    running: root.firstLock && root.lockRequested
+    onTriggered: if (!firstLockHold.running) firstLockHold.running = true
+  }
+  Process {
+    id: firstLockHold
+    command: ["/usr/libexec/omarchy-powerctl", "active"]
   }
 
   Timer {
     id: pendingSessionLockTimer
-    interval: 100
+    // Waiting for a screen: soon. After a refused lock: once a second, as
+    // Quickshell logs a warning for each refusal.
+    readonly property int screenMs: 100
+    readonly property int refusedMs: 1000
+    interval: screenMs
     repeat: true
     onTriggered: root.requestSessionLock()
   }
@@ -897,10 +1002,6 @@ Item {
   Connections {
     target: Quickshell
     function onScreensChanged() {
-      // A panel coming back is a display turning on that runWake did not ask
-      // for, so the blank state has to be given up here or a visible lock
-      // wallpaper stays frozen until the next keypress.
-      root.displaysBlank = false
       var screens = root.realScreenCount()
       if (screens > root.knownScreenCount) {
         root.resumeFingerprint()
@@ -921,6 +1022,19 @@ Item {
     else armBlankTimer()
   }
 
+  // Only the session's start lock can be the first; the mark ends it for good.
+  FileView {
+    path: root.startLocked ? root.firstLockMark : ""
+    printErrors: false
+    onLoaded: root.firstLock = false
+    onLoadFailed: root.firstLock = root.startLocked
+  }
+
+  Process {
+    id: firstLockDone
+    command: ["sh", "-c", "mkdir -p \"${1%/*}\" && : > \"$1\"", "sh", root.firstLockMark]
+  }
+
   FileView {
     path: "/etc/pam.d/omarchy-lock-password"
     watchChanges: true
@@ -934,6 +1048,7 @@ Item {
   // the failsafe can be cleared from a TTY -- so re-ask rather than act on it.
   onPasswordPamConfiguredChanged: {
     if (!passwordPamConfigured) return
+    takeStartLock()
 
     strandedLock = false
     strandedLockResolved = false
@@ -941,11 +1056,61 @@ Item {
     checkStrandedLock()
   }
 
+  // The start lock is the session's, taken once by each shell process: a
+  // reload (an update while the tablet is in use) builds this service anew
+  // and must not lock the screen again. A shell started anew (a crash, a
+  // restart) does take it.
+  FileView {
+    id: startLockMark
+    path: root.runtimeDir + "/omarchy-start-lock-pid"
+    printErrors: false
+    blockLoading: true
+  }
+
+  function takeStartLock() {
+    if (!startLocked || startLockTaken || !passwordPamConfigured) return
+    var taken = ""
+    try { taken = String(startLockMark.text() || "").trim() } catch (e) { taken = "" }
+    if (taken === String(Quickshell.processId)) {
+      startLockTaken = true
+      return
+    }
+    startLockTaken = beginLock()
+    if (startLockTaken) {
+      startLockMark.setText(Quickshell.processId + "\n")
+      logEvent("start-locked")
+    }
+  }
+
+  // The lock is on screen: lift Labwc's startup cover, and record for the
+  // installer that the PIN screen is on (omarchy-desktop-ready pin-screen).
+  Binding {
+    target: Startup
+    property: "drawingLock"
+    value: root.startLocked && root.lockRequested && !root.startupLifted
+  }
+
+  function liftStartup() {
+    if (startupLifted) return
+    startupLifted = true
+    var file = Quickshell.env("LABWC_STARTUP_READY") || ""
+    if (file !== "") Quickshell.execDetached(["touch", file])
+    pinScreenReadiness.running = true
+    logEvent("start-lock-shown")
+  }
+
+  // A child of the shell, so the record names the shell's process.
+  Process {
+    id: pinScreenReadiness
+    command: ["/usr/libexec/omarchy-desktop-ready", "pin-screen"]
+  }
+
   Component.onCompleted: {
     knownScreenCount = realScreenCount()
     refreshBackground()
     refreshFingerprintStatus()
     checkStrandedLock()
+    takeStartLock()
   }
 
   ShellIpc {
@@ -956,12 +1121,14 @@ Item {
       // omarchy-system-sleep-lock asks for the lock before every suspend.
       if (root.currentlyLocked()) root.noteSleepRequested()
       if (!root.currentlyLocked() && !root.beginLock()) return "failed"
+      // An earlier request still without its session lock is tried again
+      // now; the caller waits for "secure" in status.
+      root.retrySessionLock()
       return "ok"
     }
 
     function woke(): string {
       if (root.currentlyLocked()) {
-        root.displaysBlank = false
         root.armBlankTimer()
         root.resumeFingerprint()
       }
@@ -973,8 +1140,12 @@ Item {
     }
 
     function status(): string {
+      // "locked" counts a request too (Home and the idle screensaver hold off
+      // for it); only "secure" says the desktop cannot be seen.
       return JSON.stringify({
         locked: root.currentlyLocked(),
+        state: root.lockState(),
+        refusals: root.sessionLockRefusals,
         requested: root.lockRequested,
         pending: root.pendingSessionLock,
         sessionLocked: sessionLock.locked,
@@ -990,7 +1161,6 @@ Item {
     }
 
     function preview(): string {
-      root.refreshBackground()
       root.refreshFingerprintStatus()
       root.previewVisible = true
       return "ok"

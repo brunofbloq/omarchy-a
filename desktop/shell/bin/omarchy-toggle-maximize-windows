@@ -1,25 +1,26 @@
 #!/bin/bash
 
 # omarchy:summary=Open new windows maximized, or not
-# The rule lives in a labwc config that the session merges (labwc -m) before
-# ~/.config/labwc/rc.xml, so updates that replace rc.xml keep it. Off by default.
+# On by default: a tablet's windows fill its screen. Turned off, the
+# maximize-windows-off flag says so; omarchy-labwc-window-rules writes the
+# rule.
+#
+#   omarchy-toggle-maximize-windows           switch it, and reload labwc
+#   omarchy-toggle-maximize-windows --apply   write the rules for the current choices
 set -euo pipefail
-flag=$HOME/.local/state/omarchy/toggles/maximize-windows
-rules=$HOME/.local/state/omarchy/xdg-config/labwc/rc.xml
-mkdir -p "${flag%/*}" "${rules%/*}"
-if [[ -e $flag ]]; then
-  rm -f "$flag" "$rules"
-else
-  cat >"$rules.tmp" <<'XML'
-<?xml version="1.0"?>
-<labwc_config>
-  <windowRules>
-    <windowRule identifier="*"><action name="Maximize" /></windowRule>
-  </windowRules>
-</labwc_config>
-XML
-  mv "$rules.tmp" "$rules"
-  : >"$flag"
-fi
+# Beside this command, as installed and in the source tree alike.
+rules=${BASH_SOURCE[0]%/*}/omarchy-labwc-window-rules
+toggles=$HOME/.local/state/omarchy/toggles
+off=$toggles/maximize-windows-off
+
+case ${1:-} in
+  --apply) exec "$rules" ;;
+  '') ;;
+  *) echo 'Usage: omarchy-toggle-maximize-windows [--apply]' >&2; exit 2 ;;
+esac
+
+mkdir -p "$toggles"
+if [[ -e $off ]]; then rm -f "$off"; else : >"$off"; fi
+"$rules"
 labwc=${LABWC_PID:-$(pgrep -u "$(id -u)" -x labwc | head -1 || true)}
 [[ -z $labwc ]] || kill -HUP "$labwc"

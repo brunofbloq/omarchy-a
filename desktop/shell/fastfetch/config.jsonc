@@ -33,8 +33,8 @@
     },
     {
       "type": "command",
-      "key": "│ ├Renderer",
-      "text": "printf 'labwc: %s (forced backend)' \"${WLR_RENDERER:-unverified}\"",
+      "key": "│ ├",
+      "text": "case ${WLR_RENDERER:-} in gles2) echo 'GPU: OpenGL ES through Zink on Vulkan' ;; pixman) echo 'Software (pixman)' ;; *) echo 'Unknown' ;; esac",
       "keyColor": "green"
     },
     {
@@ -70,19 +70,13 @@
       "type": "command",
       "key": "\ue900 OS",
       "keyColor": "blue",
-      "text": "printf 'Omarchy for iPad · Community Preview'"
-    },
-    {
-      "type": "command",
-      "key": "│ ├󰘬",
-      "keyColor": "blue",
-      "text": "printf 'iPad hardware demo'"
+      "text": "version=$(omarchy-version) && echo \"Omarchy A $version\""
     },
     {
       "type": "command",
       "key": "│ ├󰔫",
       "keyColor": "blue",
-      "text": "printf 'development'"
+      "text": "omarchy-channel-current"
     },
     {
       "type": "kernel",

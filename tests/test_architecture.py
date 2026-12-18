@@ -110,6 +110,36 @@ class ArchitectureSelectionTests(unittest.TestCase):
                 with self.subTest(names=names, arch=arch), self.assertRaises(ValueError):
                     entry.targets(root, names, arch)
 
+    def test_default_armv7_compiler_is_refreshed_with_the_current_toolchain(self):
+        entry = build_entry()
+
+        class Environment:
+            calls = []
+
+            @staticmethod
+            def native():
+                return False
+
+            @classmethod
+            def build(cls, *args, **kwargs):
+                cls.calls.append((args, kwargs))
+
+        self.assertEqual(
+            entry.prepare_builder('armv7h', entry.ARMV7_COMPILER, Environment),
+            entry.ARMV7_BUILDER,
+        )
+        self.assertEqual(
+            Environment.calls,
+            [((entry.ARMV7_BUILDER, PROJECT / 'system/armv7/Containerfile', PROJECT), {'arch': 'arm'})],
+        )
+        self.assertEqual(
+            (PROJECT / 'system/armv7/Containerfile').read_text().splitlines()[0],
+            'ARG BASE_IMAGE=' + entry.ARMV7_COMPILER,
+        )
+        self.assertIn('fakeroot jq libpipewire)', (PROJECT / 'desktop/install-toolchain').read_text())
+        self.assertEqual(entry.prepare_builder('armv7h', 'custom:armv7', Environment), 'custom:armv7')
+        self.assertEqual(len(Environment.calls), 1)
+
     def test_build_propagates_isa_and_separates_component_cache_keys(self):
         entry = build_entry()
         with tempfile.TemporaryDirectory() as folder:
@@ -118,7 +148,7 @@ class ArchitectureSelectionTests(unittest.TestCase):
             (orchard / 'src/orchard').mkdir(parents=True)
             platform(orchard, 'apple-16k', 'arm64')
             platform(orchard, 'apple-armv7', 'arm')
-            calls, keys, inputs = [], {}, []
+            calls, keys = [], {}
             tools = root / 'arm'
             tools.mkdir()
             for name in ('busybox', 'dropbear', 'dropbearkey'):
@@ -130,27 +160,32 @@ class ArchitectureSelectionTests(unittest.TestCase):
                 keys[name] = extra
                 return target, 'f' * 64
 
-            def command(module, *args):
-                if module == 'orchard.inputs':
-                    inputs.append(args)
-                    path = Path(args[args.index('--output') + 1])
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(json.dumps({'platforms': {'apple-armv7': {'boards': {'p105': 's5l8942x-p105'}}},
-                                                'shared': {'tools': {name: str(tools / name) for name in
-                                                                     ('busybox', 'dropbear', 'dropbearkey')}}}))
+            # orchard's parts, handed over as orchard build does.
+            handed = root / 'inputs.json'
+            handed.write_text(json.dumps({'architecture': 'arm',
+                                          'platforms': {'apple-armv7': {'boards': {'p105': 's5l8942x-p105'}}},
+                                          'shared': {'tools': {name: str(tools / name) for name in
+                                                               ('busybox', 'dropbear', 'dropbearkey')}}}))
 
             argv = ['build', '--version', 'test', '--output', str(root / 'release'),
-                    '--orchard', str(orchard), '--platform', 'apple-armv7']
+                    '--orchard', str(orchard), '--platform', 'apple-armv7', '--inputs', str(handed)]
             with patch.dict(os.environ, dict(os.environ)), patch.object(sys, 'argv', argv), patch.object(entry, 'PROJECT', root), \
-                    patch.object(entry, 'component', component), patch.object(entry, 'orchard_command', command), \
+                    patch.object(entry, 'component', component), \
+                    patch.object(entry, 'prepare_builder', return_value=entry.ARMV7_BUILDER), \
                     patch.object(entry, 'builder_key', side_effect=lambda image: 'id:' + (image or '')), \
+                    patch.object(entry, 'package_version', return_value='0.3.1'), \
+                    patch.object(entry, 'fetch_recipe', side_effect=lambda path: (path.mkdir(parents=True),
+                                                                                 (path / 'PKGBUILD').write_text('r'))), \
                     patch.object(entry, 'run', side_effect=lambda *args: calls.append(tuple(map(str, args)))):
                 entry.main()
-            self.assertEqual(inputs[0][-2:], ('--platform', 'apple-armv7'))
-            for name in ('desktop', 'cursor', 'labwc', 'base'):
+            release = next(call for call in calls if 'release.build' in call)
+            self.assertEqual(release[release.index('--inputs') + 1], str(handed.resolve()))
+            # The package is keyed by the recipe and the version too.
+            self.assertIn('0.3.1', keys['package'])
+            for name in ('package', 'base'):
                 self.assertIn('armv7h', keys[name])
                 self.assertIn('id:' + entry.ARMV7_BUILDER, keys[name])
-            for script in ('desktop/build', 'desktop/build-cursor-helper', 'desktop/build-labwc', 'system/build-rootfs'):
+            for script in ('release.package', 'system/build-rootfs'):
                 call = next(call for call in calls if script in call)
                 self.assertEqual(call[call.index('--architecture') + 1], 'armv7h')
                 self.assertEqual(call[call.index('--builder-image') + 1], entry.ARMV7_BUILDER)
@@ -182,15 +217,17 @@ class ArchitectureSelectionTests(unittest.TestCase):
         entry = build_entry()
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            for name in ('desktop', 'cursor', 'labwc'):
+            for name in ('package',):
                 for relative in entry.INPUTS[name]:
-                    path = root / relative
+                    # A directory input gets a file in it; the wrapper below is one of the desktop's.
+                    path = root / relative / 'fixture' if (PROJECT / relative).is_dir() else root / relative
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text('source fixture')
+            (root / 'desktop/snapshot_buildenv.py').write_text('wrapper')
             make = lambda path, work: path.write_text('binary fixture')
             first = {}
             producer = json.dumps(PRODUCER, sort_keys=True)
-            for name in ('desktop', 'cursor', 'labwc'):
+            for name in ('package',):
                 _, first[name] = entry.component(root, name, entry.INPUTS[name], make, artifact='binary', extra=[producer])
             (root / 'desktop/snapshot_buildenv.py').write_text('changed wrapper')
             second = {}

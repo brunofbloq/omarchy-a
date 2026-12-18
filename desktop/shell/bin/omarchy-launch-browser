@@ -1,0 +1,23 @@
+#!/bin/bash
+
+# omarchy:summary=Launch the default browser as determined by xdg-settings.
+# omarchy:args=[url]
+
+# Labwc port, under upstream's name and arguments. The tablet's browser is
+# Firefox (with the Omafox extension), so this starts it rather than reading
+# xdg-settings' default, in the app's own scope as every launcher entry is
+# (uwsm-app). --private is Firefox's --private-window. Upstream then focuses the
+# window through Hyprland; Firefox raises its own window for a new URL.
+
+# Where Firefox is not installed (the slim ARMv7 image has NetSurf instead), the
+# first of NetSurf and the desktop's default opens the URL: --private and
+# --new-window are Firefox's, and NetSurf takes only addresses.
+if command -v firefox >/dev/null; then
+  exec uwsm-app -a firefox -- firefox "${@/--private/--private-window}"
+fi
+urls=()
+for argument in "$@"; do [[ $argument == --* ]] || urls+=("$argument"); done
+if command -v netsurf >/dev/null; then
+  exec uwsm-app -a netsurf -- netsurf "${urls[@]}"
+fi
+exec xdg-open "${urls[@]:-https://start.duckduckgo.com}"

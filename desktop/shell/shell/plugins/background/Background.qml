@@ -40,7 +40,6 @@ Item {
   property var sizeQueue: []
   property bool finishingTransition: false
   property int backgroundVersion: 0
-  property int reloadVersion: 0
   property int revealStartedVersion: -1
   property int pendingThemeVersion: -1
   property string pendingColorsRaw: ""
@@ -98,7 +97,7 @@ Item {
   }
 
   function setBackground(path, instant) {
-    if (instant) reloadVersion += 1
+    if (instant) Wallpaper.revision++
     transitionBackground("", path, path, instant, instant)
   }
 
@@ -119,7 +118,14 @@ Item {
     failedBackground = ""
     revealStartedVersion = -1
 
+    // OWE draws a video background and fades the last still into it. That
+    // still stays on screen until OWE has the first frame and suspends this
+    // layer, so the desktop does not show an empty background meanwhile. A
+    // running reveal finishes on its incoming still, which OWE fades from.
+    if (!instant && !root.suspended && displayedBackground && isVideo(path) && !isVideo(displayedBackground)) return
+
     revealAnimation.stop()
+    revealGraceTimer.stop()
     finishingTransition = false
 
     // Video frames are not fed through the image-only reveal stack. Switching
@@ -129,6 +135,7 @@ Item {
       incomingBackground = ""
       preparedBackground = ""
       displayedBackground = finalPath
+      pruneNativeSizes()
       revealProgress = 1
       return
     }
@@ -166,18 +173,54 @@ Item {
     if (!incomingBackground || revealProgress >= 1) applyPendingTheme()
   }
 
+  // Every screen slides together, so the reveal waits until each one has
+  // decoded its incoming frame. A screen that cannot decode in time, or at
+  // all, does not hold the others past a short grace; it joins the running
+  // reveal once its frame is ready.
   function startReveal(panel) {
     if (!incomingBackground) return
-    panel.maskReady = true
-    if (revealStartedVersion === backgroundVersion) return
+    if (revealStartedVersion === backgroundVersion) {
+      panel.maskReady = true
+      return
+    }
+    for (var other of backgrounds.instances) {
+      if (!other.incomingReady()) {
+        revealGraceTimer.start()
+        return
+      }
+    }
+    beginReveal()
+  }
+
+  function beginReveal() {
+    if (!incomingBackground || revealStartedVersion === backgroundVersion) return
+    revealGraceTimer.stop()
     revealStartedVersion = backgroundVersion
+    for (var panel of backgrounds.instances) {
+      if (panel.incomingReady()) panel.maskReady = true
+    }
     applyPendingTheme()
     revealAnimation.restart()
   }
 
+  // The incoming frame stays over the base until the base has drawn the new
+  // background on every screen. Ending it when the first screen is ready
+  // left a larger screen, still decoding, black for a moment.
+  function maybeFinishTransition() {
+    if (!finishingTransition || !ready) return
+    incomingBackground = ""
+    oldBackground = ""
+    preparedBackground = ""
+    finishingTransition = false
+    pruneNativeSizes()
+  }
+
+  onReadyChanged: maybeFinishTransition()
+
   function prepareBackground(path) {
     path = String(path || "").trim()
     // Only a still that is not already on screen is worth decoding ahead.
+    if (Quickshell.env("QT_QUICK_BACKEND") === "software") return
     if (!path || isVideo(path) || path === lastTransitionPath || path === displayedBackground) return
     requestNativeSize(path)
     preparedBackground = path
@@ -224,10 +267,11 @@ Item {
       Util.execArgv(["omarchy-shell", "shell", "summon", "omarchy.image-picker", payload])
   }
 
+  // omarchy-theme-bg-set tells this service of the new background itself. A
+  // refresh here would start an ordinary transition under an intro's cover.
   Process {
     id: bgSwitchProc
     command: ["bash", "-c", "background=$(omarchy-theme-bg-switcher); [[ -n $background ]] && omarchy-theme-bg-set \"$background\""]
-    onExited: root.refreshBackground()
   }
 
   Process {
@@ -242,6 +286,7 @@ Item {
       // An unreadable header records 0x0, which decodes at screen size.
       known[path] = { width: width > 0 ? width : 0, height: height > 0 ? height : 0 }
       root.nativeSizes = known
+      root.pruneNativeSizes()
       root.sizeQueue = root.sizeQueue.filter(function(queued) { return queued !== sizeProbe.path })
       root.probeNextSize()
     }
@@ -312,6 +357,13 @@ Item {
   }
 
   Timer {
+    id: revealGraceTimer
+    interval: 250
+    repeat: false
+    onTriggered: root.beginReveal()
+  }
+
+  Timer {
     id: pendingThemeFallbackTimer
     interval: 300
     repeat: false
@@ -328,14 +380,25 @@ Item {
     easing.type: Easing.OutCubic
     onFinished: {
       if (root.incomingBackground) {
-        root.displayedBackground = root.currentBackground || root.incomingBackground
+        // After a video was chosen during the reveal, the incoming still
+        // stays until OWE takes the background.
+        root.displayedBackground = root.currentBackground && !root.isVideo(root.currentBackground)
+          ? root.currentBackground : root.incomingBackground
         root.finishingTransition = true
       }
       root.revealProgress = 1
+      // A base already holding the new background stays ready, so no
+      // change of ready would end the transition.
+      Qt.callLater(root.maybeFinishTransition)
     }
   }
 
-  Component.onCompleted: refreshBackground()
+  Component.onCompleted: {
+    if (Quickshell.env("OMARCHY_START_LOCKED") !== "1") refreshBackground()
+  }
+  AfterStartup {
+    onTriggered: if (Quickshell.env("OMARCHY_START_LOCKED") === "1" && !root.currentBackground) root.refreshBackground()
+  }
 
   Variants {
     id: backgrounds
@@ -346,13 +409,9 @@ Item {
       required property var modelData
 
       screen: modelData
-      visible: !remapGuard.remapping && !root.suspended
+      visible: !root.suspended
       anchors { top: true; bottom: true; left: true; right: true }
 
-      ScreenMoveRemap {
-        id: remapGuard
-        window: panel
-      }
       color: "transparent"
       // Keep render updates enabled. The background layer has been observed to
       // lose its committed buffer while parked with updatesEnabled=false,
@@ -361,8 +420,27 @@ Item {
       updatesEnabled: true
 
       property bool maskReady: false
+      // A function, not a binding: onStatusChanged can run before a binding
+      // on the same status has caught up.
+      function incomingReady() {
+        return root.incomingBackground !== "" && incomingFrame.status === Image.Ready
+      }
       property int readyFrames: 0
       readonly property bool backgroundReady: base.ready && readyFrames >= 2
+
+      // Orchard: a compositor that holds a session's first picture until the
+      // shell has drawn (Labwc's startup cover) names a file to create once
+      // the wallpaper is on screen.
+      // Once: the compositor removes the file after its fade.
+      // A session that starts locked lifts it from the lock instead
+      // (plugins/lock/Service.qml): the desktop is not to be seen first.
+      readonly property string startupReadyFile: Quickshell.env("OMARCHY_START_LOCKED") === "1" ? "" : (Quickshell.env("LABWC_STARTUP_READY") || "")
+      property bool startupSignalled: false
+      onBackgroundReadyChanged: {
+        if (!backgroundReady || startupSignalled || startupReadyFile === "") return
+        startupSignalled = true
+        Quickshell.execDetached(["touch", startupReadyFile])
+      }
 
       FrameAnimation {
         running: base.ready && panel.readyFrames < 2
@@ -379,25 +457,30 @@ Item {
       // decoded at native size first, and a wallpaper smaller than the screen
       // is decoded at its own size rather than scaled up to cover the screen.
       readonly property bool sized: width > 0 && height > 0
-      readonly property int decodeWidth: sized ? Math.ceil(width * screen.devicePixelRatio) : 0
-      readonly property int decodeHeight: sized ? Math.ceil(height * screen.devicePixelRatio) : 0
+      // On a tablet, swapping width/height must not clear and asynchronously
+      // decode the wallpaper again. Keep one orientation-independent decode.
+      // A high-water mark also ignores intermediate geometry during rotation.
+      readonly property bool tabletRotation: Quickshell.env("OMARCHY_TOUCH_MODE") === "1"
+      readonly property int requestedDecodeEdge: sized ? Math.ceil(Math.max(width, height) * screen.devicePixelRatio) : 0
+      property int stableDecodeEdge: 0
+      onRequestedDecodeEdgeChanged: {
+        if (requestedDecodeEdge > stableDecodeEdge) stableDecodeEdge = requestedDecodeEdge
+      }
+      readonly property int decodeWidth: sized ? (tabletRotation ? Math.max(stableDecodeEdge, requestedDecodeEdge) : Math.ceil(width * screen.devicePixelRatio)) : 0
+      readonly property int decodeHeight: sized ? (tabletRotation ? Math.max(stableDecodeEdge, requestedDecodeEdge) : Math.ceil(height * screen.devicePixelRatio)) : 0
 
       function decodeSize(path) {
         if (!sized || !path) return Qt.size(0, 0)
         var native = root.nativeSizes[path]
         // ImageMagick metadata is optional: missing/late probes must never
         // prevent Qt's own decoder from drawing a wallpaper.
-        if (native === undefined) return Qt.size(decodeWidth, decodeHeight)
-        if (native.width > 0 && (native.width < decodeWidth || native.height < decodeHeight)) return Qt.size(native.width, native.height)
-        return Qt.size(decodeWidth, decodeHeight)
+        return Wallpaper.decodeSize(native, decodeWidth, decodeHeight)
       }
 
       function maybeStartReveal() {
-        if (!root.incomingBackground || root.revealProgress !== 0 || maskReady) return
-        if (incomingFrame.status !== Image.Ready) return
+        if (!incomingReady() || root.revealProgress >= 1 || maskReady) return
         Qt.callLater(function() {
-          if (!root.incomingBackground || root.revealProgress !== 0 || maskReady) return
-          if (incomingFrame.status !== Image.Ready) return
+          if (!incomingReady() || root.revealProgress >= 1 || maskReady) return
           root.startReveal(panel)
         })
       }
@@ -412,29 +495,28 @@ Item {
       BackgroundMedia {
         id: base
         anchors.fill: parent
-        path: root.displayedBackground
-        version: root.reloadVersion
+        // The screen-sized copy (Wallpaper.display); a copy that fails gives
+        // way to the original before the background is resolved again.
+        path: Wallpaper.display(root.displayedBackground)
+        version: Wallpaper.revision
         cached: true
         constrainDecode: true
+        grabbed: Quickshell.env("QT_QUICK_BACKEND") !== "software"
         decodeSize: panel.decodeSize(root.displayedBackground)
-        onFailedChanged: if (failed) root.recoverBackground(path)
-        onReadyChanged: {
-          panel.readyFrames = 0
-          if (ready && root.finishingTransition) {
-            root.incomingBackground = ""
-            root.oldBackground = ""
-            root.preparedBackground = ""
-            root.finishingTransition = false
-            root.pruneNativeSizes()
-          }
+        onFailedChanged: {
+          if (!failed) return
+          if (path !== root.displayedBackground) Wallpaper.dropCopy(path)
+          else root.recoverBackground(path)
         }
+        onReadyChanged: panel.readyFrames = 0
       }
 
       Image {
         id: oldFrame
         anchors.fill: parent
         readonly property size decode: panel.decodeSize(root.oldBackground)
-        source: decode.width > 0 ? root.imageUrl(root.oldBackground) : ""
+        readonly property string file: Wallpaper.display(root.oldBackground)
+        source: decode.width > 0 && file ? root.imageUrl(file) : ""
         sourceSize.width: decode.width
         sourceSize.height: decode.height
         fillMode: Image.PreserveAspectCrop
@@ -450,7 +532,9 @@ Item {
         id: incomingLayer
         anchors.fill: parent
         visible: root.incomingBackground !== "" && incomingFrame.status === Image.Ready && (root.revealProgress >= 1 || panel.maskReady)
-        layer.enabled: root.incomingBackground !== "" && root.revealProgress < 1
+        // The mask stays on until the base takes over: turning the layer off
+        // as the reveal ends redraws the frame unmasked mid-transition.
+        layer.enabled: root.incomingBackground !== "" && panel.maskReady
         layer.smooth: true
         layer.effect: MultiEffect {
           maskEnabled: true
@@ -466,7 +550,8 @@ Item {
           // image, so a transition to it can reveal at once.
           readonly property string framePath: root.incomingBackground || root.preparedBackground
           readonly property size decode: panel.decodeSize(framePath)
-          source: decode.width > 0 ? root.imageUrl(framePath) : ""
+          readonly property string file: Wallpaper.display(framePath)
+          source: decode.width > 0 && file ? root.imageUrl(file) : ""
           sourceSize.width: decode.width
           sourceSize.height: decode.height
           fillMode: Image.PreserveAspectCrop
@@ -482,7 +567,10 @@ Item {
         id: revealMask
         anchors.fill: parent
         visible: false
-        layer.enabled: true
+        // Only allocate the offscreen mask FBO while a wallpaper transition is
+        // actually running; keeping layer.enabled unconditionally pins an extra
+        // full-screen GPU texture at idle.
+        layer.enabled: root.incomingBackground !== ""
 
         readonly property real slant: -0.18
         readonly property real centerTop: width / 2 - slant * height / 2
@@ -514,15 +602,41 @@ Item {
         }
       }
 
-      MouseArea {
-        anchors.fill: parent
-        acceptedButtons: Qt.LeftButton | Qt.RightButton
-        onDoubleClicked: function(mouse) {
-          if (mouse.button === Qt.RightButton) root.openThemeSwitcher()
-          else root.openSelector()
-          mouse.accepted = true
-        }
-      }
+      DesktopClicks { service: root }
+    }
+  }
+
+  // OWE's video layer takes no clicks, and this service's own layer is hidden
+  // under it while a video plays. A clear layer above the video and below
+  // every window keeps the desktop's double-clicks working meanwhile.
+  Variants {
+    model: root.suspended ? Quickshell.screens : []
+
+    PanelWindow {
+      required property var modelData
+
+      screen: modelData
+      visible: root.suspended
+      color: "transparent"
+      anchors { top: true; bottom: true; left: true; right: true }
+      exclusionMode: ExclusionMode.Ignore
+      WlrLayershell.namespace: "omarchy-background"
+      WlrLayershell.layer: WlrLayer.Bottom
+      WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+
+      DesktopClicks { service: root }
+    }
+  }
+
+  // Inline components do not see this file's ids, so each one is handed the service.
+  component DesktopClicks: MouseArea {
+    required property var service
+    anchors.fill: parent
+    acceptedButtons: Qt.LeftButton | Qt.RightButton
+    onDoubleClicked: function(mouse) {
+      if (mouse.button === Qt.RightButton) service.openThemeSwitcher()
+      else service.openSelector()
+      mouse.accepted = true
     }
   }
 }

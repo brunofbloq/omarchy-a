@@ -1,0 +1,154 @@
+"""The omarchy-a package's files as `make install` lays them out (desktop/install-tree), with stand-ins
+for the compiled helpers and the fetched sources: what tests read instead of the recipe's build."""
+import functools
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+# Tests run helpers out of the shared tree; they must not leave __pycache__ in it.
+sys.dont_write_bytecode = True
+os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+
+PROJECT = Path(__file__).resolve().parents[1]
+INSTALL = PROJECT / 'desktop/install-tree'
+UPSTREAM_DIR = 'omarchy'
+
+
+def elf(architecture='aarch64'):
+    arm = architecture == 'armv7h'
+    data = bytearray(52 if arm else 64)
+    data[:7] = b'\x7fELF' + bytes((1 if arm else 2, 1, 1))
+    struct.pack_into('<HHI', data, 16, 3, 40 if arm else 183, 1)
+    struct.pack_into('<H', data, 40 if arm else 52, len(data))
+    if arm:
+        struct.pack_into('<I', data, 36, 0x05000400)
+    return bytes(data)
+
+
+def inputs(base):
+    """BUILD, OMARCHY and DBUS_NEXT for install-tree, under BASE."""
+    build, upstream, wheel = base / 'build', base / UPSTREAM_DIR, base / 'wheel'
+    build.mkdir()
+    for name in ('xr-hapticsd', 'wvkbd-mobintl', 'wtype', 'omarchy-powerd', 'omarchy-powerprofilesd', 'powerprofilesctl', 'omarchy-bluetooth-pair', 'omarchy-mute-switch', 'omarchy-powerctl', 'omarchy-keyboard', 'arch-ipad-rotate-output', 'arch-ipad-auto-brightness', 'omarchy-nightlight', 'omarchy-desktop-ready', 'omarchy-rotation-lock', 'omarchy-launcher-recent-files', 'omarchy-render-labwc-theme', 'omarchy-render-labwc-buttons', 'omarchy-shell-ipc', 'uwsm-app-fast'):
+        (build / name).write_bytes(elf())
+    (build / 'wtype.LICENSE').write_text('MIT\n')
+    (upstream / 'themes/jade-horse/backgrounds').mkdir(parents=True)
+    (upstream / 'themes/jade-horse/backgrounds/01-mountain-horses.webp').write_bytes(b'RIFF\0\0\0\0WEBP')
+    (upstream / 'themes/jade-horse/colors.toml').write_text('foreground = "#d4e0d0"\n')
+    (upstream / 'themes/tokyo-night/backgrounds').mkdir(parents=True)
+    (upstream / 'themes/tokyo-night/backgrounds/0-liftoff.webp').write_bytes(b'RIFF\0\0\0\0WEBP')
+    (upstream / 'themes/tokyo-night/colors.toml').write_text('foreground = "#c0caf5"\n')
+    (upstream / 'icons/papercraft').mkdir(parents=True)
+    (upstream / 'icons/papercraft/folio.svg.tpl').write_text('<svg fill="{{ icon_main }}"/>\n')
+    (upstream / 'icons/papercraft/btop.svg.tpl').write_text('<svg/>\n')
+    outside = base / 'outside-theme'
+    outside.mkdir(mode=0o711)
+    outside.chmod(0o711)
+    (upstream / 'themes/external-theme').symlink_to(outside, target_is_directory=True)
+    # Upstream's commands: one the package ships, one it holds back, one of
+    # its own replaces.
+    (upstream / 'bin').mkdir()
+    for name in ('omarchy-upstream-only', 'omarchy-battery-low', 'omarchy-theme-set',
+                 'omarchy-launch-floating-terminal-with-presentation'):
+        (upstream / 'bin' / name).write_text('#!/bin/bash\necho upstream\n')
+    # Mirror the source calls exercised by the package's install-helper guard.
+    for command, helpers in (
+        ('omarchy-install-browser', ('helpers/browser-policy.sh',)),
+        ('omarchy-channel-set', ('helpers/pacman.sh',)),
+        ('omarchy-apply-pacman', ('helpers/pacman.sh',)),
+        ('omarchy-refresh-pacman', ('helpers/pacman.sh',)),
+        ('omarchy-reinstall-pkgs', ('helpers/pacman.sh',)),
+        ('omarchy-drive-password', ('provisioning/luks-rekey.sh',)),
+        ('omarchy-provision-owner', (
+            'provisioning/luks-rekey.sh',
+            'provisioning/setup-form.sh',
+            'provisioning/console-font.sh',
+            'provisioning/oem.sh',
+            'provisioning/progress-icon.sh',
+        )),
+    ):
+        sources = ''.join(f'source "$OMARCHY_PATH/install/{helper}"\n' for helper in helpers)
+        (upstream / 'bin' / command).write_text('#!/bin/bash\n' + sources)
+    (upstream / 'default/hypr/toggles').mkdir(parents=True)
+    (upstream / 'default/hypr/toggles/bar-glassy.lua').write_text('-- glassy\n')
+    # Upstream's own version file is stale (4.0.0.alpha even at 4.6 RCs).
+    (upstream / 'version').write_text('4.0.0.alpha\n')
+    # Upstream's command texts: an English text ours words the same, one only
+    # upstream has, and another language's catalog.
+    (upstream / 'default/i18n/en').mkdir(parents=True)
+    (upstream / 'default/i18n/en/cli.json').write_text(
+        '{"system.rebooting": "Rebooting", "webapp.intro": "Let\'s create a new web app"}\n')
+    (upstream / 'default/i18n/en/shell.json').write_text('{"upstream.only": "Upstream"}\n')
+    (upstream / 'default/i18n/da').mkdir()
+    (upstream / 'default/i18n/da/cli.json').write_text('{"webapp.intro": "Lad os lave en webapp"}\n')
+    # The browser policy helper and what it installs, and one helper that stays out.
+    (upstream / 'install/helpers').mkdir(parents=True)
+    for name in ('as-root.sh', 'browser-policy.sh', 'pacman.sh'):
+        (upstream / 'install/helpers' / name).write_text('# %s\n' % name)
+    (upstream / 'default/chromium/policies').mkdir(parents=True)
+    (upstream / 'default/chromium/policies/omarchy.json').write_text('{}\n')
+    # An extension whose icon links to upstream's own icon.png.
+    (upstream / 'icon.png').write_bytes(b'\x89PNG')
+    (upstream / 'default/chromium/extensions/copy-url').mkdir(parents=True)
+    (upstream / 'default/chromium/extensions/copy-url/manifest.json').write_text('{"icons": {"16": "icon.png"}}\n')
+    (upstream / 'default/chromium/extensions/copy-url/icon.png').symlink_to('../../../../icon.png')
+    (upstream / 'default/chromium/native-messaging-hosts').mkdir()
+    (upstream / 'default/chromium/native-messaging-hosts/com.omarchy.copy_url.json').write_text('{}\n')
+    (upstream / 'default/firefox').mkdir()
+    (upstream / 'default/firefox/policies.json').write_text('{}\n')
+    (upstream / 'config').mkdir()
+    (upstream / 'config/chromium-flags.conf').write_text('--ozone-platform=wayland\n')
+    (upstream / 'config/qtengine').mkdir()
+    (upstream / 'config/qtengine/config.json').write_text('{"theme": {}}\n')
+    (upstream / 'default/themed').mkdir()
+    (upstream / 'default/themed/qtengine.colors.tpl').write_text('[Colors:Window]\n')
+    (upstream / 'applications').mkdir()
+    (upstream / 'applications/foot.desktop').write_text('[Desktop Entry]\nName=Terminal\n')
+    (wheel / 'dbus_next/aio').mkdir(parents=True)
+    (wheel / 'dbus_next/__init__.py').write_text('# dbus\n')
+    (wheel / 'dbus_next/aio/__init__.py').write_text('# aio\n')
+    (wheel / 'dbus_next-0.2.3.dist-info').mkdir()
+    (wheel / 'dbus_next-0.2.3.dist-info/LICENSE').write_text('MIT\n')
+    return build, upstream, wheel
+
+
+def install(root, base, umask=0o077):
+    build, upstream, wheel = inputs(base)
+    previous = os.umask(umask)
+    try:
+        return subprocess.run(['bash', str(INSTALL), str(root), str(build), str(upstream), str(wheel)],
+                              capture_output=True, text=True, timeout=120)
+    finally:
+        os.umask(previous)
+
+
+@functools.lru_cache(maxsize=None)
+def tree():
+    """One installed tree for every test that only reads it."""
+    base = Path(tempfile.mkdtemp(prefix='omarchy-a-tree-'))
+    result = install(base / 'root', base)
+    if result.returncode:
+        raise AssertionError('desktop/install-tree failed:\n' + result.stderr + result.stdout)
+    import atexit
+    atexit.register(shutil.rmtree, base, True)
+    return base / 'root'
+
+
+def upstream():
+    """The stand-in upstream inputs used for the shared installed tree."""
+    return tree().parent / UPSTREAM_DIR
+
+
+def mode(path):
+    return path.stat().st_mode & 0o777
+
+
+def system_files():
+    """{path in the package: (bytes, mode)} of every file the package installs."""
+    root = tree()
+    return {path.relative_to(root).as_posix(): (path.read_bytes(), mode(path))
+            for path in root.rglob('*') if path.is_file() and not path.is_symlink()}

@@ -341,8 +341,7 @@ QtObject {
   }
 
   readonly property QtObject bar: QtObject {
-    // Tablet port: a larger top-bar target without scaling menus or theme text.
-    readonly property int sizeHorizontal: Math.max(38, root.barToken("size-horizontal", 26))
+    readonly property int sizeHorizontal: root.barToken("size-horizontal", 26)
     readonly property int sizeVertical:   root.barToken("size-vertical",   28)
     // Calibrated notch cutout height in logical px, for panels whose real
     // cutout differs from the derived default (see BarModel.notchHeight).
@@ -351,23 +350,36 @@ QtObject {
       var v = Number(root.barOverrides["notch-height"])
       return (isFinite(v) && v > 0) ? Math.round(v) : 0
     }
-    readonly property int iconSlot:       Math.max(40, root.barToken("icon-slot", 27))
-    readonly property int iconCanvas:     Math.max(22, root.barToken("icon-canvas", 16))
-    readonly property int iconFont:       Math.max(19, root.barToken("icon-font", 13))
-    readonly property int iconSize:       Math.min(iconCanvas, Math.max(18, root.barToken("icon-size", 12)))
-    readonly property int statusSlot:     Math.max(28, root.barToken("status-slot", 21))
+    readonly property int iconSlot:       root.barToken("icon-slot",       27)
+    readonly property int iconCanvas:     root.barToken("icon-canvas",     16)
+    readonly property int iconFont:       root.barToken("icon-font",       13)
+    readonly property int iconSize:       Math.min(iconCanvas, root.barToken("icon-size", 12))
+    readonly property int statusSlot:     root.barToken("status-slot",     21)
   }
 
   // Off with Hyprland's own animations, as `omarchy toggle animations` turns
   // them off for machines that render on the CPU. Every shell animation runs
   // for Style.duration(ms), which is then 0, so nothing is drawn in between.
-  property bool reduceMotion: false
+  // Animations off: the setting (Hyprland's animations:enabled), or a shell
+  // drawn without a GPU (the session's software desktop, QT_QUICK_BACKEND
+  // software), where every moving frame is the processor's: things change
+  // at once there, and following a finger stays.
+  property bool motionOff: false
+  readonly property bool softwareRendering: Quickshell.env("QT_QUICK_BACKEND") === "software"
+  readonly property bool reduceMotion: motionOff || softwareRendering
 
   function duration(ms) {
     return reduceMotion ? 0 : ms
   }
 
+  // A strong ease-out, for anything appearing or moving in answer to the
+  // pointer: it starts at once and settles without a bounce.
+  readonly property var easeOut: [0.23, 1.0, 0.32, 1.0, 1.0, 1.0]
+
+  readonly property bool hasHyprland: (Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE") || "") !== ""
+
   function refresh() {
+    if (!hasHyprland) return
     hyprctlProc.running = true
     gapsOutProc.running = true
     animationsProc.running = true
@@ -478,7 +490,7 @@ QtObject {
       waitForEnd: true
       onStreamFinished: {
         try {
-          root.reduceMotion = JSON.parse(text || "{}").bool === false
+          root.motionOff = JSON.parse(text || "{}").bool === false
         } catch (e) {
           // hyprctl missing / Hyprland not running — leave the previous value.
         }

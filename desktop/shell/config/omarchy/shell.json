@@ -7,10 +7,10 @@
     "layout": {
       "left": [{ "id": "omarchy.menu" }],
       "centerBegin": [],
-      "center": [{ "id": "omarchy.clock", "format": "HH:mm" }],
+      "center": [{ "id": "omarchy.clock", "format": "HH:mm", "narrow": "left" }],
       "centerEnd": [],
       "right": [
-        { "id": "ipadlinux.keyboard" },
+        { "id": "omarchy.indicators", "items": ["Dnd", "StayAwake"] },
         { "id": "omarchy.audio" },
         { "id": "omarchy.bluetooth" },
         { "id": "omarchy.network" },
@@ -19,10 +19,11 @@
       ]
     }
   },
+  "home": { "dock": ["folio", "foot", "org.omarchy.settings"] },
   "disabledPlugins": [
-    "omarchy.dock", "omarchy.polkit",
-    "omarchy.notifications", "omarchy.media",
-    "omarchy.battery", "omarchy.nightlight", "omarchy.remote-session",
+    "omarchy.dock",
+    "omarchy.media",
+    "omarchy.remote-session",
     "omarchy.reminders", "omarchy.emojis",
     "omarchy.clipboard"
   ],

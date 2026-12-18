@@ -392,6 +392,281 @@ function layoutWidgets(layout, memo) {
   return { sections: bySection, keys: Object.keys(next).sort(), entries: entries }
 }
 
+// The layout a narrow bar shows, such as a phone's in portrait, where the
+// widgets of a tablet's bar run into the clock. It is made from the one layout
+// in shell.json by each entry's `narrow` setting: false takes the widget
+// off the first page, a section's name moves it to the end of that section,
+// "hidden" leaves it out of a narrow bar altogether (Orchard: a phone reaches
+// it through the control center instead), and an entry without the setting
+// stays where it is. The entries themselves
+// are passed on untouched, so a widget keeps its settings in either layout.
+//
+// No widget is dropped for good: when some are off the first page, the right
+// section ends in the overflow widget, and each press of it turns to the next
+// page. Page 1 and up show the widgets taken off: the left section keeps the
+// widgets that are its own and fills up to narrowSlots with them, the right
+// section takes the next ones beside the overflow widget. After the last page
+// comes the first again.
+var overflowId = "omarchy.overflow"
+// Touch slots beside a centered clock on the narrowest bars (320 to 430 px).
+var narrowSlots = 3
+
+function narrowOverflow(layout) {
+  var source = isPlainObject(layout) ? layout : {}
+  var held = []
+  var ownLeft = 0
+  for (var r = 0; r < sections.length; r++) {
+    var list = Array.isArray(source[sections[r]]) ? source[sections[r]] : []
+    for (var i = 0; i < list.length; i++) {
+      var hint = isPlainObject(list[i]) ? list[i].narrow : undefined
+      if (hint === "hidden") continue
+      if (hint === false) held.push(list[i])
+      else if (sections[r] === "left" && (hint === undefined || hint === "left")) ownLeft++
+    }
+  }
+  var leftRoom = Math.max(0, narrowSlots - ownLeft)
+  return { held: held, leftRoom: leftRoom, pageSize: leftRoom + narrowSlots - 1 }
+}
+
+function narrowPages(layout) {
+  var overflow = narrowOverflow(layout)
+  return 1 + Math.ceil(overflow.held.length / overflow.pageSize)
+}
+
+// The page a narrow bar shows the widget on, or -1 when the layout lacks it.
+function narrowPageOf(layout, id) {
+  var overflow = narrowOverflow(layout)
+  for (var h = 0; h < overflow.held.length; h++)
+    if (entryId(overflow.held[h]) === id) return 1 + Math.floor(h / overflow.pageSize)
+  var source = isPlainObject(layout) ? layout : {}
+  for (var r = 0; r < sections.length; r++) {
+    var list = Array.isArray(source[sections[r]]) ? source[sections[r]] : []
+    for (var i = 0; i < list.length; i++) if (entryId(list[i]) === id) return 0
+  }
+  return -1
+}
+
+function overflowPageIndex(page, count) {
+  var index = Math.floor(Number(page) || 0)
+  return index >= 0 && index < count ? index : 0
+}
+
+function narrowLayout(layout, page) {
+  var source = isPlainObject(layout) ? layout : {}
+  var overflow = narrowOverflow(source)
+  var shown = overflowPageIndex(page, narrowPages(source))
+  var out = {}
+  for (var s = 0; s < sections.length; s++) out[sections[s]] = []
+  for (var r = 0; r < sections.length; r++) {
+    var list = Array.isArray(source[sections[r]]) ? source[sections[r]] : []
+    for (var i = 0; i < list.length; i++) {
+      var hint = isPlainObject(list[i]) ? list[i].narrow : undefined
+      if (hint === false || hint === "hidden") continue
+      var target = sections.indexOf(hint) !== -1 ? hint : sections[r]
+      if (shown > 0 && (target === "right" || (target === "left" && target !== sections[r]))) continue
+      out[target].push(list[i])
+    }
+  }
+  if (shown > 0) {
+    var turned = overflow.held.slice((shown - 1) * overflow.pageSize, shown * overflow.pageSize)
+    out.left = out.left.concat(turned.slice(0, overflow.leftRoom))
+    out.right = turned.slice(overflow.leftRoom)
+  }
+  if (overflow.held.length > 0) out.right.push({ id: overflowId })
+  return out
+}
+
+// Orchard: the notch ears' layout.
+// Keep the narrow hints, even when the full screen would be wide enough for
+// a centered clock. The right section's last key is the bar's overflow button.
+function notchWidgetLayout(layout) {
+  var out = {}
+  sections.forEach(function(region) { out[region] = [] })
+  sections.forEach(function(region) {
+    (layout[region] || []).forEach(function(entry) {
+      var hint = isPlainObject(entry) ? entry.narrow : undefined
+      if (hint === "hidden" || entryId(entry) === overflowId) return
+      var target = sections.indexOf(hint) !== -1 ? hint : region
+      if (target === "left" && centerSections.indexOf(region) !== -1) target = region
+      if (target === "tray" && hint === false) target = "right"
+      out[target].push(entry)
+    })
+  })
+  out.right.push({ id: overflowId })
+  return out
+}
+
+// Widgets that keep the first page when an ear can't hold everything, in
+// order: the launcher button, the clock, the battery.
+// The battery percentage is the power widget (omarchy.battery is a plugin
+// that is off by default).
+var notchClockId = "omarchy.clock"
+var notchPriority = ["omarchy.menu", notchClockId, "omarchy.power", "omarchy.battery"]
+
+// Orchard: the notch ears and their paging; upstream has no notched bars.
+// Page the same overflow control by measured slot width instead of a fixed
+// slot count. On the first page favor the clock and the outer status icons.
+// Keep each widget in its section, including the center sections in the left ear.
+// `compactWidthForKey(key)` is the width a widget takes in its compact form
+// (the power widget drops its percentage), or a non-positive number or
+// nothing for a widget without one. Compact forms are used on the first page
+// only, when that keeps more priority widgets there.
+function notchPages(widgets, ears, widthForKey, compactWidthForKey) {
+  var overflowKey = widgets.sections.right[widgets.sections.right.length - 1]
+  var overflowWidth = Math.ceil(widthForKey(overflowKey))
+  var leftWidth = ears.left.width
+  var rightWidth = ears.right.width
+  function compactWidth(key, natural) {
+    var width = compactWidthForKey ? Math.ceil(Number(compactWidthForKey(key))) : 0
+    return width > 0 && width < Math.ceil(natural) ? width : 0
+  }
+  function row(region, key) {
+    return { naturalWidth: Math.ceil(widthForKey(key)), region: region, key: key, id: entryId(widgets.entries[key]), width: Math.ceil(widthForKey(key)), compactWidth: compactWidth(key, widthForKey(key)), later: widgets.entries[key].narrow === false }
+  }
+  var left = ["center", "left", "centerBegin", "centerEnd"].reduce(function(rows, region) {
+    return rows.concat(widgets.sections[region].map(function(key) { return row(region, key) }))
+  }, [])
+  var right = widgets.sections.right.slice(0, -1).map(function(key) { return row("right", key) })
+  function needsOverflow(rows, width, compact) {
+    return rows.some(function(item) { return item.later }) ||
+      rows.reduce(function(sum, item) { return sum + (compact && item.compactWidth ? item.compactWidth : item.width) }, 0) > width
+  }
+  var overflow = needsOverflow(left, leftWidth) || needsOverflow(right, rightWidth)
+  // Everything fits once the compact forms are used: one page, no button.
+  var compactOnly = overflow && !(needsOverflow(left, leftWidth, true) || needsOverflow(right, rightWidth, true))
+  if (compactOnly) overflow = false
+  var pages = []
+  do {
+    var first = pages.length === 0
+    var page = {}
+    sections.forEach(function(region) { page[region] = [] })
+    page.tray = widgets.sections.tray
+
+    // If the right ear cannot show its next widget beside the button, give
+    // that widget the entire ear and put the button in the other ear.
+    // On the first page the priority widgets keep their ear: when they leave
+    // no room for the button there, it goes to the other ear if it fits.
+    function priorityWidth(rows) {
+      return rows.reduce(function(sum, item) {
+        return sum + (notchPriority.indexOf(item.id) !== -1 ? item.width : 0)
+      }, 0)
+    }
+    var buttonLeft = overflow && overflowWidth <= leftWidth && (overflowWidth > rightWidth ||
+      (!first && right.length && right[0].width > rightWidth - overflowWidth) ||
+      (first && priorityWidth(right) + overflowWidth > rightWidth &&
+        priorityWidth(left) + overflowWidth <= leftWidth))
+    var compacted = []
+    if (first && compactOnly) {
+      left.concat(right).forEach(function(item) {
+        if (item.compactWidth) { item.width = item.compactWidth; compacted.push(item) }
+      })
+    }
+    var movedClock = null
+    var clockRegion = ""
+    if (first && overflow) {
+      // Choose how the button, the compact forms and the clock share the two
+      // ears so the most priority widgets (menu, clock, battery) stay on this
+      // page: compact forms are tried battery first, then the clock too; the
+      // clock is tried in the left ear first, then the right; the button in
+      // the right ear first, then the left. The first arrangement that
+      // scores best wins, so a roomy ear compacts nothing.
+      // A clock the layout put in the right section stays in the right ear.
+      var clockRow = left.concat(right).filter(function(item) { return item.id === notchClockId })[0] || null
+      var clockMovable = !!clockRow && clockRow.region !== "right"
+      var best = null
+      function compactAt(item, level) {
+        return !!item.compactWidth && (level === 2 || (level === 1 && item.id !== notchClockId))
+      }
+      ;[0, 1, 2].forEach(function(level) {
+        ;(clockMovable ? ["left", "right"] : ["left"]).forEach(function(clockEar) {
+          ;[false, true].forEach(function(left_) {
+            if (left_ && overflowWidth > leftWidth) return
+            var room = { left: leftWidth - (left_ ? overflowWidth : 0), right: rightWidth - (left_ ? 0 : overflowWidth) }
+            // A higher priority outweighs every lower one together.
+            var score = left.concat(right)
+              .filter(function(item) { return notchPriority.indexOf(item.id) !== -1 })
+              .sort(function(a, b) { return notchPriority.indexOf(a.id) - notchPriority.indexOf(b.id) })
+              .reduce(function(sum, item) {
+                var ear = item === clockRow && clockMovable ? clockEar : (item.region === "right" ? "right" : "left")
+                var width = compactAt(item, level) ? item.compactWidth : item.width
+                if (width > room[ear]) return sum
+                room[ear] -= width
+                return sum + Math.pow(2, notchPriority.length - notchPriority.indexOf(item.id))
+              }, 0)
+            if (!best || score > best.score) best = { score: score, level: level, clockEar: clockEar, buttonLeft: left_ }
+          })
+        })
+      })
+      buttonLeft = best.buttonLeft
+      left.concat(right).forEach(function(item) {
+        if (compactAt(item, best.level)) { item.width = item.compactWidth; compacted.push(item) }
+      })
+      if (clockMovable && best.clockEar === "right") {
+        movedClock = clockRow
+        clockRegion = clockRow.region
+        left.splice(left.indexOf(clockRow), 1)
+        clockRow.region = "right"
+        right.unshift(clockRow)
+      }
+    }
+    function take(rows, remaining, fromEnd) {
+      // Priority widgets are offered room first, then the rest in their
+      // normal order (outermost first on the right of the first page).
+      var normal = fromEnd ? rows.slice().reverse() : rows
+      var ordered = normal.filter(function(item) { return notchPriority.indexOf(item.id) !== -1 })
+        .sort(function(a, b) { return notchPriority.indexOf(a.id) - notchPriority.indexOf(b.id) })
+        .concat(normal.filter(function(item) { return notchPriority.indexOf(item.id) === -1 }))
+      var taken = ordered.filter(function(item) {
+        if ((first && item.later && notchPriority.indexOf(item.id) === -1) || item.width > remaining) return false
+        remaining -= item.width
+        return true
+      })
+      rows.forEach(function(item) {
+        if (taken.indexOf(item) !== -1) page[item.region].push(item.key)
+      })
+      return rows.filter(function(item) { return taken.indexOf(item) === -1 })
+    }
+    var leftRest = take(left, leftWidth - (buttonLeft ? overflowWidth : 0), false)
+    var rightRest = take(right, rightWidth - (overflow && !buttonLeft ? overflowWidth : 0), first)
+    compacted.forEach(function(item) {
+      if (leftRest.indexOf(item) !== -1 || rightRest.indexOf(item) !== -1) item.width = item.naturalWidth
+    })
+    if (movedClock) {
+      // Moved into the right ear for this page only; if it didn't fit, it
+      // waits in its own section.
+      if (rightRest.indexOf(movedClock) !== -1) {
+        rightRest.splice(rightRest.indexOf(movedClock), 1)
+        leftRest.unshift(movedClock)
+      }
+    }
+    page.compact = compacted.filter(function(item) {
+      return page[item.region].indexOf(item.key) !== -1
+    }).map(function(item) { return item.key })
+    if (movedClock) movedClock.region = clockRegion
+    if (!first && leftRest.length === left.length && rightRest.length === right.length) {
+      // A single wide/custom widget can exceed an entire ear. Give it a page
+      // of its own and let the ear clip it rather than dropping it.
+      buttonLeft = rightRest.length > 0
+      var wide = (buttonLeft ? rightRest : leftRest).shift()
+      page[wide.region].push(wide.key)
+    }
+    if (overflow) {
+      if (buttonLeft) page.left.unshift(overflowKey)
+      else page.right.push(overflowKey)
+    }
+    pages.push(page)
+    left = leftRest
+    right = rightRest
+  } while (left.length || right.length)
+  // A lone page has nothing to turn to.
+  if (pages.length === 1) {
+    sections.forEach(function(region) {
+      pages[0][region] = pages[0][region].filter(function(key) { return key !== overflowKey })
+    })
+  }
+  return pages
+}
+
 // The rows a section's model shows: one per widget, under its key
 // (layoutWidgets), and a spacer before the widget at each index in `places`,
 // or after the last for the section's length. A row holds nothing but its
@@ -463,15 +738,31 @@ function roomLengths(extent, shares) {
   return lengths
 }
 
+// The bar leaves out layout entries that aren't widgets, so it counts a
+// section by the widgets in it. Where the widget the bar draws at `index`
+// sits among a section's raw entries, or past them all for one past the last
+// widget; -1 for an index further out than that.
+function rawEntryIndex(entries, index, normalize) {
+  var widgets = 0
+  for (var i = 0; i < entries.length; i++) {
+    if (!normalize(entries[i])) continue
+    if (widgets === index) return i
+    widgets++
+  }
+  return index === widgets ? entries.length : -1
+}
+
+function entryNormalizer(normalizeEntry) {
+  return typeof normalizeEntry === "function" ? normalizeEntry : function(entry) { return entryId(entry) ? entry : null }
+}
+
 // Moves a dragged widget's entry in a shell config. `move` is
 // { from: { region, index, id }, to: { region, index } }, with indexes into
-// the sections as the bar draws them and `to.index` -1 for the end of the
-// section. The bar leaves out entries that aren't widgets, so the indexes
-// count only those `normalizeEntry` keeps, and an entry at `from` that
-// doesn't have the dragged widget's id leaves the config alone. Returns
-// whether the layout changed.
+// the sections as the bar draws them (rawEntryIndex) and `to.index` -1 for
+// the end of the section. An entry at `from` that doesn't have the dragged
+// widget's id leaves the config alone. Returns whether the layout changed.
 function moveEntry(config, move, normalizeEntry) {
-  var normalize = typeof normalizeEntry === "function" ? normalizeEntry : function(entry) { return entryId(entry) ? entry : null }
+  var normalize = entryNormalizer(normalizeEntry)
   if (!isPlainObject(config) || !move || !move.from || !move.to) return false
   if (sections.indexOf(move.from.region) === -1 || sections.indexOf(move.to.region) === -1) return false
   if (!isPlainObject(config.bar)) config.bar = {}
@@ -480,24 +771,12 @@ function moveEntry(config, move, normalizeEntry) {
   if (!Array.isArray(layout[move.from.region])) layout[move.from.region] = []
   if (!Array.isArray(layout[move.to.region])) layout[move.to.region] = []
 
-  // Where the widget the bar draws at `index` sits among the raw entries, or
-  // past them all for one past the last widget.
-  function rawIndex(entries, index) {
-    var widgets = 0
-    for (var i = 0; i < entries.length; i++) {
-      if (!normalize(entries[i])) continue
-      if (widgets === index) return i
-      widgets++
-    }
-    return index === widgets ? entries.length : -1
-  }
-
   var fromEntries = layout[move.from.region]
   var toEntries = layout[move.to.region]
-  var fromIndex = rawIndex(fromEntries, Number(move.from.index))
+  var fromIndex = rawEntryIndex(fromEntries, Number(move.from.index), normalize)
   if (fromIndex < 0 || fromIndex >= fromEntries.length || entryId(normalize(fromEntries[fromIndex])) !== String(move.from.id)) return false
 
-  var toIndex = Number(move.to.index) >= 0 ? rawIndex(toEntries, Number(move.to.index)) : toEntries.length
+  var toIndex = Number(move.to.index) >= 0 ? rawEntryIndex(toEntries, Number(move.to.index), normalize) : toEntries.length
   if (toIndex < 0) toIndex = toEntries.length
   var sameSection = fromEntries === toEntries
   if (sameSection && fromIndex < toIndex) toIndex -= 1
@@ -508,6 +787,40 @@ function moveEntry(config, move, normalizeEntry) {
   return true
 }
 
+// Drops a widget dragged off the bar from a shell config. `from` is
+// { region, index, id }, as moveEntry's. Just the layout entry goes, the way
+// a move only moves it: a clone dragged off vanishes rather than bringing
+// back the widget it shadows, as disabling it in settings would. Returns
+// whether the layout changed.
+function removeEntry(config, from, normalizeEntry) {
+  var normalize = entryNormalizer(normalizeEntry)
+  if (!isPlainObject(config) || !from || sections.indexOf(from.region) === -1) return false
+  var layout = isPlainObject(config.bar) && isPlainObject(config.bar.layout) ? config.bar.layout : null
+  var entries = layout && Array.isArray(layout[from.region]) ? layout[from.region] : null
+  if (!entries) return false
+
+  var index = rawEntryIndex(entries, Number(from.index), normalize)
+  if (index < 0 || index >= entries.length || entryId(normalize(entries[index])) !== String(from.id)) return false
+  entries.splice(index, 1)
+  return true
+}
+
+// How far a point sits outside a bar strip `width` by `height` at the
+// origin, in pixels. Zero anywhere over the strip, so a drag along the bar
+// never arms removal; past it, the straight-line distance to the nearest
+// edge, so escaping by a corner takes the same pull as going straight off.
+function dragDistanceOutside(point, width, height) {
+  var x = Number(point && point.x)
+  var y = Number(point && point.y)
+  var w = Number(width)
+  var h = Number(height)
+  if (!isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h)) return 0
+
+  var dx = x < 0 ? -x : (x > w ? x - w : 0)
+  var dy = y < 0 ? -y : (y > h ? y - h : 0)
+  return Math.sqrt(dx * dx + dy * dy)
+}
+
 // Display cutouts (a camera notch at the top of a laptop panel) are described
 // by the platform's own package, in /usr/share/omarchy-platform/display-cutouts.json:
 //
@@ -516,6 +829,10 @@ function moveEntry(config, move, normalizeEntry) {
 // A panel matches a screen whose connector name starts with `connector` and
 // whose mode is width x height physical pixels; `top` is how many physical rows
 // at its top the cutout covers. Anything malformed is dropped.
+// Orchard: `corner` is an optional physical radius; panels with corners
+// but no notch have `top: 0`. `notchLeft` and `notchRight` bound a notch
+// horizontally in physical pixels. Orchard's boards get the same shape from
+// orchard's own screen data instead (parseScreens).
 function parseCutouts(text) {
   var parsed
   try {
@@ -530,31 +847,85 @@ function parseCutouts(text) {
     var width = Number(panel.width)
     var height = Number(panel.height)
     var top = Number(panel.top)
+    var corner = panel.corner === undefined ? 0 : Number(panel.corner)
     if (typeof panel.connector !== "string" || panel.connector === "") continue
-    if (!(width > 0) || !(height > 0) || !(top > 0) || top >= height) continue
-    cutouts.push({ connector: panel.connector, width: width, height: height, top: top })
+    if (!isFinite(width) || !isFinite(height) || !(width > 0) || !(height > 0)) continue
+    if (panel.top == null || !(top >= 0) || top >= height) continue
+    if (!isFinite(corner) || corner < 0 || (top === 0 && corner === 0)) continue
+    var cutout = { connector: panel.connector, width: width, height: height, top: top }
+    if (top > 0 && panel.notchLeft > 0 && panel.notchLeft < panel.notchRight && panel.notchRight < width) {
+      cutout.notchLeft = Number(panel.notchLeft)
+      cutout.notchRight = Number(panel.notchRight)
+    }
+    if (corner > 0) cutout.corner = corner
+    cutouts.push(cutout)
   }
   return cutouts
 }
 
-// The cutout at the top of this screen, in logical pixels, or 0. `mode` is the
-// output's physical mode as Hyprland reports it ({ width, height, transform }).
+// Orchard: the shape of this board's own screen, from the screen data orchard
+// installs on every system, /usr/lib/orchard/screens.json (orchard's
+// producers/platform_layer.py). It comes from Apple: the device tree's corner
+// radius, in points (`scale` physical pixels each), and Xcode's screen mask,
+// whose notch orchard gives as { left, right, bottom } in physical pixels of
+// the upright panel. Entries are keyed by device-tree compatible; the board's
+// own list (/sys/firmware/devicetree/base/compatible, most specific first)
+// picks the first one described. The built-in panel is then the output whose
+// physical mode is that screen's size, whatever its connector is called, so
+// the result has the cutouts' shape (parseCutouts) with an empty connector. A
+// board orchard describes no shape for, or a file without the fields, gives
+// nothing, and its bar stays as it is.
+function parseScreens(text, compatibles) {
+  var parsed
+  try {
+    parsed = JSON.parse(String(text || ""))
+  } catch (error) {
+    return []
+  }
+  if (!parsed || parsed.schema !== 1 || !Array.isArray(parsed.screens)) return []
+  var board = Array.isArray(compatibles) ? compatibles : []
+  for (var i = 0; i < board.length; i++) {
+    var compatible = String(board[i] || "")
+    if (compatible === "") continue
+    var screen = parsed.screens.find(function(entry) { return !!entry && entry.compatible === compatible })
+    if (!screen) continue
+    var width = Number(screen.width)
+    var height = Number(screen.height)
+    if (!isFinite(width) || !isFinite(height) || !(width > 0) || !(height > 0)) return []
+    var cutout = { connector: "", width: width, height: height, top: 0 }
+    var corner = Number(screen.corner_radius) * Number(screen.scale)
+    if (isFinite(corner) && corner > 0) cutout.corner = corner
+    var notch = screen.notch || {}
+    var left = Number(notch.left)
+    var right = Number(notch.right)
+    var bottom = Number(notch.bottom)
+    if (bottom > 0 && bottom < height && left > 0 && left < right && right < width) {
+      cutout.top = bottom
+      cutout.notchLeft = left
+      cutout.notchRight = right
+    }
+    return cutout.top > 0 || cutout.corner > 0 ? [cutout] : []
+  }
+  return []
+}
+
+// Orchard: Match the physical mode for both the notch and the corners.
+// `mode` is the compositor's { width, height, transform }.
 // Qt's devicePixelRatio is a whole number even at a fractional scale, so the
 // logical size times it rebuilds the mode only at whole scales; that stands in
-// just until Hyprland's answer arrives. A mode Hyprland reports that matches no
-// panel has no cutout.
-function cutoutTop(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode) {
+// just until the compositor's answer arrives.
+function matchPanel(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode, anyRotation) {
   var name = String(screenName || "")
   var logical = Number(logicalWidth)
   var logicalTall = Number(logicalHeight)
-  if (!(logical > 0) || !(logicalTall > 0)) return 0
+  if (!(logical > 0) || !(logicalTall > 0)) return null
   var width = Number(mode && mode.width)
   var height = Number(mode && mode.height)
   if (width > 0 && height > 0) {
     // Turned a quarter or upside down, the cutout is on another edge.
     var transform = Number(mode.transform) || 0
-    if (transform !== 0 && transform !== 4) return 0
-    if ((width > height) !== (logical > logicalTall)) return 0
+    if (!anyRotation && transform !== 0 && transform !== 4) return null
+    if (!anyRotation && (width > height) !== (logical > logicalTall)) return null
   } else {
     var scale = Number(devicePixelRatio) > 0 ? Number(devicePixelRatio) : 1
     width = Math.round(logical * scale)
@@ -565,10 +936,59 @@ function cutoutTop(cutouts, screenName, logicalWidth, logicalHeight, devicePixel
     var panel = list[i]
     if (name.indexOf(panel.connector) !== 0) continue
     // Logical sizes are rounded, so a rebuilt mode can be a couple of pixels off.
-    if (Math.abs(width - panel.width) <= 4 && Math.abs(height - panel.height) <= 4)
-      return Math.ceil(panel.top * logical / width)
+    var upright = Math.abs(width - panel.width) <= 4 && Math.abs(height - panel.height) <= 4
+    var sideways = anyRotation && Math.abs(width - panel.height) <= 4 && Math.abs(height - panel.width) <= 4
+    if (upright || sideways) {
+      // Align the physical dimensions with the logical screen's axes.
+      var swapAxes = anyRotation && ((width > height) !== (logical > logicalTall))
+      return { panel: panel, width: swapAxes ? height : width, height: swapAxes ? width : height }
+    }
   }
-  return 0
+  return null
+}
+
+// The cutout at the top of this screen, in logical pixels, or 0.
+function cutoutTop(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode) {
+  var match = matchPanel(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode, false)
+  return match ? Math.ceil(match.panel.top * logicalWidth / match.width) : 0
+}
+
+// Orchard: The lit edge moves inward toward each corner. Measure the inset
+// at the edge of the centered icon canvas closest to the edge of the bar.
+function cornerInset(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode, thickness, content, vertical) {
+  var match = matchPanel(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode, true)
+  if (!match || !match.panel.corner) return 0
+  var scale = vertical ? logicalHeight / match.height : logicalWidth / match.width
+  var radius = match.panel.corner * scale
+  var depth = Math.max(0, (thickness - content) / 2)
+  return depth >= radius ? 0 : radius - Math.sqrt(radius * radius - (radius - depth) * (radius - depth))
+}
+
+// Orchard: Labwc reports physical modes through wlr-randr. Use the same
+// transform numbers as omarchy-monitor-state and the Hyprland mode.
+function parseRandrModes(text) {
+  var modes = Object.create(null)
+  var outputs
+  try {
+    outputs = JSON.parse(String(text || ""))
+  } catch (error) {
+    return modes
+  }
+  if (!Array.isArray(outputs)) return modes
+  var transforms = ["normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"]
+  for (var i = 0; i < outputs.length; i++) {
+    var output = outputs[i]
+    if (!output || output.enabled !== true || typeof output.name !== "string" || !output.name || !Array.isArray(output.modes)) continue
+    var current = output.modes.find(function(mode) { return mode && mode.current === true })
+    if (!current || !isFinite(current.width) || !isFinite(current.height) || !(current.width > 0) || !(current.height > 0)) continue
+    modes[output.name] = {
+      width: Number(current.width),
+      height: Number(current.height),
+      transform: Math.max(0, transforms.indexOf(output.transform))
+    }
+    if (Number(output.scale) > 0) modes[output.name].scale = Number(output.scale)
+  }
+  return modes
 }
 
 // The height a top bar on this screen must reach to cover its cutout, or a
@@ -582,28 +1002,80 @@ function notchFloor(cutouts, position, screenName, logicalWidth, logicalHeight, 
   return Number(calibrated) > 0 ? Math.round(Number(calibrated)) : top
 }
 
-// A cutout covers the middle of a top bar, so that bar draws its center
-// section beside the right one.
-function centerBesideRight(cutouts, position, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode) {
-  return position === "top" && cutoutTop(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode) > 0
+// Orchard: where a notched panel's cutout is once the output is turned, as the
+// logical edge of the screen and the strip it covers, in logical pixels at the
+// current scale. A bar on a long edge never meets the notch then, but a
+// maximized window spans the full width and its content at one short edge
+// lies under it. The compositor's transform (wl_output, as wlr-randr and
+// parseRandrModes number them: 0..3 normal, 90, 180, 270, 4..7 the same
+// after a mirror) says where the physical top went. A turn by 90 puts it on
+// the logical right, by 270 on the left, by 180 at the bottom. A mirror is
+// applied first, across the logical vertical axis: it swaps the left and the
+// right for a quarter turn and leaves the bottom alone. Upright (0, 4) the
+// top bar's own floor covers it, so null. Without the compositor's mode there
+// is no rotation to read, so null.
+function notchSafeArea(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode) {
+  if (!(Number(mode && mode.width) > 0) || !(Number(mode && mode.height) > 0)) return null
+  var transform = Number(mode.transform) || 0
+  if (transform < 0 || transform > 7 || transform === 0 || transform === 4) return null
+  var match = matchPanel(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode, true)
+  if (!match || !(match.panel.top > 0)) return null
+  var flipped = transform >= 4
+  var turn = transform % 4
+  var edge = turn === 2 ? "bottom" : (turn === 1) !== flipped ? "right" : "left"
+  // Physical pixels per logical pixel along the edge's normal: the scale the
+  // compositor reports, else the one the aligned mode implies.
+  var vertical = edge === "left" || edge === "right"
+  var scale = Number(mode.scale) > 0 ? Number(mode.scale)
+    : (vertical ? match.width / logicalWidth : match.height / logicalHeight)
+  return { edge: edge, depth: Math.ceil(match.panel.top / scale) }
 }
 
-// Whether a top bar can't tell its floor yet: Hyprland hasn't reported the
-// screen's mode, the logical size times Qt's ratio matched no panel (as at a
-// fractional scale), and a described panel's connector matches the screen, so
-// the mode may still bring a cutout. Such a bar waits for the mode before it
-// maps rather than guess a floor. A screen no entry's connector matches never
-// waits.
+// Narrow laptop cutouts without measured extents keep the upstream layout.
+function centerBesideRight(cutouts, position, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode) {
+  if (position !== "top") return false
+  var match = matchPanel(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode, false)
+  return !!match && match.panel.top > 0 && match.panel.notchLeft === undefined
+}
+
+// Safe spans for a top bar beside a wide notch. Snap both boundaries away
+// from the cutout so a fractional scale cannot round a slot into the notch.
+function notchEars(cutouts, position, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode, inset) {
+  if (position !== "top") return null
+  var match = matchPanel(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode, false)
+  if (!match || match.panel.notchLeft === undefined) return null
+  var panel = match.panel
+  var flipped = Number(mode && mode.transform) === 4
+  var left = flipped ? panel.width - panel.notchRight : panel.notchLeft
+  var right = flipped ? panel.width - panel.notchLeft : panel.notchRight
+  var scale = Number(mode && mode.scale) || match.width / logicalWidth
+  var leftEnd = Math.floor(left / scale)
+  var rightStart = Math.ceil(right / scale)
+  return {
+    left: { x: inset, width: Math.max(0, leftEnd - inset) },
+    right: { x: rightStart, width: Math.max(0, logicalWidth - inset - rightStart) }
+  }
+}
+
+// Whether a top bar can't tell its floor yet: neither the compositor's mode
+// nor Qt's reconstructed mode is available to settle it. Orchard: simpledrm
+// shares a connector prefix across panels. Wait only if the logical aspect
+// ratio could be a notched panel, allowing for rounding at fractional scales.
 function cutoutPending(cutouts, position, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode) {
   if (position !== "top") return false
   if (Number(mode && mode.width) > 0 && Number(mode && mode.height) > 0) return false
+  if (!(logicalWidth > 0) || !(logicalHeight > 0)) return false
+  if (matchPanel(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode, true)) return false
+  var aspect = Math.min(logicalWidth, logicalHeight) / Math.max(logicalWidth, logicalHeight)
   var name = String(screenName || "")
   var list = Array.isArray(cutouts) ? cutouts : []
-  var described = false
   for (var i = 0; i < list.length; i++) {
-    if (name.indexOf(list[i].connector) === 0) described = true
+    var panel = list[i]
+    if (!(panel.top > 0) || name.indexOf(panel.connector) !== 0) continue
+    var panelAspect = Math.min(panel.width, panel.height) / Math.max(panel.width, panel.height)
+    if (Math.abs(aspect - panelAspect) < 0.01) return true
   }
-  return described && !(cutoutTop(cutouts, screenName, logicalWidth, logicalHeight, devicePixelRatio, mode) > 0)
+  return false
 }
 
 // The bar's thickness on the screen with this name, from the sizes a bar
@@ -615,15 +1087,37 @@ function barSizeFor(sizes, screenName, fallback) {
   return size > 0 ? size : fallback
 }
 
+// Whether a workspace holds a real fullscreen window, which fades the bar out
+// and has to take the clicks along its edge. Hyprland reports a maximized
+// window as fullscreen 1 and a real one with bit 2 set; only the latter hides
+// the bar. `toplevels` are Quickshell's Hyprland toplevels.
+function fullscreenOn(toplevels, workspaceId) {
+  var list = toplevels || []
+  for (var i = 0; i < list.length; i++) {
+    var toplevel = list[i]
+    if (!toplevel || !toplevel.workspace || toplevel.workspace.id !== workspaceId) continue
+    var ipc = toplevel.lastIpcObject
+    if (ipc && (Number(ipc.fullscreen) & 2) !== 0) return true
+  }
+  return false
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     barSizeFor: barSizeFor,
+    fullscreenOn: fullscreenOn,
     centerBesideRight: centerBesideRight,
+    cornerInset: cornerInset,
     cutoutPending: cutoutPending,
     cutoutTop: cutoutTop,
     isDrawnSlot: isDrawnSlot,
+    matchPanel: matchPanel,
+    notchEars: notchEars,
+    notchSafeArea: notchSafeArea,
     notchFloor: notchFloor,
     parseCutouts: parseCutouts,
+    parseScreens: parseScreens,
+    parseRandrModes: parseRandrModes,
     pickDrawnSlot: pickDrawnSlot,
     pickPanelSlot: pickPanelSlot,
     nearestDropTarget: nearestDropTarget,
@@ -634,9 +1128,17 @@ if (typeof module !== "undefined") {
     dropRoom: dropRoom,
     sectionRows: sectionRows,
     layoutWidgets: layoutWidgets,
+    narrowLayout: narrowLayout,
+    narrowPages: narrowPages,
+    narrowPageOf: narrowPageOf,
+    notchPages: notchPages,
+    notchWidgetLayout: notchWidgetLayout,
+    overflowPageIndex: overflowPageIndex,
     fadeShares: fadeShares,
     roomLengths: roomLengths,
     moveEntry: moveEntry,
+    removeEntry: removeEntry,
+    dragDistanceOutside: dragDistanceOutside,
     navigationRegions: navigationRegions,
     slotEdge: slotEdge,
     sections: sections,

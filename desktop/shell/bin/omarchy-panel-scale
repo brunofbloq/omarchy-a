@@ -1,0 +1,39 @@
+#!/bin/bash
+
+# omarchy:summary=Print the scale an Apple panel starts at, from orchard's screen data
+# omarchy:args=WIDTHxHEIGHT
+# omarchy:hidden=true
+
+# The scale iOS gives this board's built-in panel (its points), so a screen
+# starts at the size it has under iOS. It comes from orchard's screen data,
+# /usr/lib/orchard/screens.json (Apple's: the device tree's artwork scale and
+# Xcode's panel sizes), for the first of the board's device tree compatibles
+# it describes. WIDTHxHEIGHT is the output's mode, either orientation: it must
+# be that panel, or the panel short of its notch's rows, as Linux finds the
+# iPhone X's screen today (1125x2346). A board or mode orchard has no entry
+# for (a VM, an external monitor) prints nothing and fails: callers leave
+# such a screen alone.
+# orchard's scale is the one to start at, whole or not: the iPhone Plus panels
+# take 2.5 there (iOS draws them at 3x and shrinks the picture to 2.61).
+set -euo pipefail
+[[ ${1:-} =~ ^([0-9]+)x([0-9]+)$ ]] || { echo "Usage: omarchy-panel-scale WIDTHxHEIGHT" >&2; exit 2; }
+w=${BASH_REMATCH[1]} h=${BASH_REMATCH[2]}
+(( w <= h )) || { t=$w; w=$h; h=$t; }
+screens=${OMARCHY_SCREENS_FILE:-/usr/lib/orchard/screens.json}
+compatibles=${OMARCHY_COMPATIBLE_FILE:-/sys/firmware/devicetree/base/compatible}
+[[ -r $screens && -r $compatibles ]] || exit 1
+
+# scale, width, height and notch depth of the board's entry.
+entry=$(tr '\0' '\n' < "$compatibles" | jq -Rrs --slurpfile data "$screens" '
+  ($data[0].screens // []) as $screens
+  | [split("\n")[] | select(. != "") as $c | $screens[] | select(.compatible == $c)][0]
+  // empty
+  | [.scale, .width // 0, .height // 0, .notch.bottom // 0] | @tsv' 2>/dev/null) || exit 1
+[[ -n $entry ]] || exit 1
+IFS=$'\t' read -r scale pw ph notch <<< "$entry"
+[[ $scale =~ ^[0-9]+(\.[0-9]+)?$ && $pw =~ ^[0-9]+$ && $ph =~ ^[0-9]+$ && $notch =~ ^[0-9]+$ ]] || exit 1
+if (( pw > 0 && ph > 0 )); then
+  (( pw <= ph )) || { t=$pw; pw=$ph; ph=$t; }
+  (( w == pw && h <= ph && h >= ph - notch )) || exit 1
+fi
+echo "$scale"

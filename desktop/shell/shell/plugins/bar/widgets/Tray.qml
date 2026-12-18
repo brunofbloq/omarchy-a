@@ -107,7 +107,7 @@ BarWidget {
     // Flickable keeps its offset across a model swap whenever the new content
     // is still tall enough to hold it, so a menu dismissed while scrolled
     // would otherwise reopen part-way down with its first entries off screen.
-    trayMenuFlick.contentY = 0
+    if (trayMenuPopupLoader.item) trayMenuPopupLoader.item.resetScroll()
     // Clear the reactive stack before tearing anything down, so no binding can
     // read a partially-destroyed opener while this runs. Then destroy deepest
     // first: an inner opener's menu entry is owned by its parent's children
@@ -142,7 +142,17 @@ BarWidget {
   }
 
   function openTrayMenu(item, anchorItem, mouse) {
-    if (!item || !item.menu) {
+    if (!item) return
+
+    // Apps that draw their own context menu (Windows apps under Wine) publish
+    // no D-Bus menu, and Quickshell can only show D-Bus menus. Ask the app
+    // for its menu instead.
+    if (!item.hasMenu) {
+      Util.execArgv(["omarchy-tray-context-menu", item.id])
+      return
+    }
+
+    if (!item.menu) {
       var point = anchorItem.QsWindow.contentItem.mapFromItem(anchorItem, mouse.x, mouse.y)
       item.display(anchorItem.QsWindow.window, point.x, point.y)
       return
@@ -167,7 +177,7 @@ BarWidget {
     return String(icon || "")
   }
 
-  // Symbolic icons ship a fixed fill (often near-white) that the host is meant
+  // Symbolic icons ship a fixed fill (light or dark) that the host is meant
   // to recolor to its foreground; detect them by the freedesktop "-symbolic"
   // name suffix so they can be tinted instead of rendered as-is.
   function iconIsSymbolic(icon) {
@@ -444,12 +454,13 @@ BarWidget {
     }
   }
 
-  PopupCard {
+  OnDemandLoader { id: managePopupLoader; requested: root.managePopupOpen; sourceComponent: root.managePopupComponent }
+  property Component managePopupComponent: PopupCard {
     id: managePopup
     anchorItem: root
     owner: root
     bar: root.bar
-    open: root.managePopupOpen
+    open: !!managePopupLoader.item && root.managePopupOpen
     contentWidth: managePopup.fittedContentWidth(Style.space(300))
     contentHeight: managePopup.fittedContentHeight(manageColumn.implicitHeight)
 
@@ -570,12 +581,14 @@ BarWidget {
     menu: root.activeTrayItem ? root.activeTrayItem.menu : null
   }
 
-  PopupCard {
+  OnDemandLoader { id: trayMenuPopupLoader; requested: root.trayMenuOpen; sourceComponent: root.trayMenuPopupComponent }
+  property Component trayMenuPopupComponent: PopupCard {
     id: trayMenuPopup
+    function resetScroll() { trayMenuFlick.contentY = 0 }
     anchorItem: root.activeTrayAnchor || root
     owner: root
     bar: root.bar
-    open: root.trayMenuOpen
+    open: !!trayMenuPopupLoader.item && root.trayMenuOpen
     // The card fades out over 140ms (visible stays true for that whole time --
     // see PopupCard's own visible: open || card.opacity > 0), so resetting on
     // "open" would swap a live submenu for the root menu mid-fade: a visible
@@ -841,12 +854,19 @@ BarWidget {
       layer.enabled: trayIconRoot.symbolic
     }
 
-    MultiEffect {
+    // Paint the foreground through the icon's alpha. MultiEffect's colorization
+    // keeps the source's lightness, so a dark fill stayed dark on a dark bar.
+    Rectangle {
       anchors.fill: trayIconImage
-      source: trayIconImage
+      color: root.foreground
       visible: trayIconRoot.symbolic
-      colorization: 1.0
-      colorizationColor: root.foreground
+      layer.enabled: trayIconRoot.symbolic
+      layer.effect: MultiEffect {
+        maskEnabled: true
+        maskSource: trayIconImage
+        maskThresholdMin: 0.5
+        maskSpreadAtMin: 1.0
+      }
     }
   }
 
@@ -878,8 +898,8 @@ BarWidget {
     }
 
     TrayIcon {
-      x: (parent.width - width) / 2
-      y: (parent.height - height) / 2
+      x: Math.round((parent.width - width) / 2)
+      y: Math.round((parent.height - height) / 2)
       width: Style.bar.iconSize
       height: Style.bar.iconSize
       icon: trayItemRoot.modelData.icon
@@ -909,6 +929,11 @@ BarWidget {
         } else {
           trayItemRoot.modelData.activate()
         }
+      }
+      // A double-click's second click lands here, not in onClicked.
+      onDoubleClicked: function(mouse) {
+        if (mouse.button === Qt.LeftButton && TrayModel.activatesOnDoubleClick(trayItemRoot.modelData))
+          trayItemRoot.modelData.activate()
       }
       onWheel: function(wheel) {
         trayItemRoot.modelData.scroll(wheel.angleDelta.y, false)

@@ -1,28 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# The Python that runs this build (tools/build.py passes its own); tomllib needs 3.11 or newer.
+PYTHON=${PYTHON:-python3}
 umask 077
 
 here=$(cd "$(dirname "$0")" && pwd)
 project=$(cd "$here/.." && pwd)
-output='' desktop='' release='' architecture=aarch64 builder_image=''
+output='' package='' release='' architecture=aarch64 builder_image='' local_packages=''
 while (($#)); do
   case "$1" in
     --output) output=$2; shift 2;;
-    --desktop) desktop=$2; shift 2;;
+    --local-packages) local_packages=$2; shift 2;;
+    --package) package=$2; shift 2;;
     --release) release=$2; shift 2;;
     --architecture) architecture=$2; shift 2;;
     --builder-image) builder_image=$2; shift 2;;
     *) echo "Unknown argument: $1" >&2; exit 2;;
   esac
 done
-if [[ -z "$output" || -z "$release" || ! -d "$desktop/payload" ||
-      ! -d "$desktop/packages" || -e "$output" ]]; then
-  echo 'Usage: ./system/build-rootfs --output DIRECTORY --desktop DIRECTORY --release NAME [--architecture aarch64|armv7h] [--builder-image IMAGE]' >&2
+if [[ -z "$output" || -z "$release" || ! -f "$package/package.json" || -e "$output" ]]; then
+  echo 'Usage: ./system/build-rootfs --output DIRECTORY --package DIRECTORY --release NAME [--architecture aarch64|armv7h] [--builder-image IMAGE] [--local-packages DIRECTORY]' >&2
   exit 2
 fi
 case "$architecture" in
   aarch64) expected_machine=aarch64; container_args=(--arch arm64);;
-  armv7h) expected_machine=armv7l; container_args=(--platform linux/arm/v7);;
+  # armv8l: a 64-bit ARM kernel's 32-bit mode (linux32), which runs ARMv7 code.
+  armv7h) expected_machine=armv7l; [[ $(uname -m) != armv8l ]] || expected_machine=armv8l; container_args=(--platform linux/arm/v7);;
   *) echo "Unsupported userspace architecture: $architecture" >&2; exit 2;;
 esac
 podman=$(command -v podman || true)
@@ -32,10 +35,14 @@ if [[ ${ORCHARD_BUILD_NATIVE:-0} != 1 ]]; then
 else
   [[ $EUID == 0 && $(uname -m) == "$expected_machine" ]] || { echo "Native rootfs assembly requires Linux $expected_machine as root" >&2; exit 1; }
 fi
-absolute() { python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$1"; }
+absolute() { "$PYTHON" -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$1"; }
 output=$(absolute "$output")
-desktop=$(absolute "$desktop")
-"$project/desktop/build" --verify "$desktop" --architecture "$architecture"
+package=$(absolute "$package")
+# Orchard packages built from a packages checkout (tools/build.py), installed ahead of [orchard]'s.
+if [[ -n "$local_packages" ]]; then
+  local_packages=$(absolute "$local_packages")
+fi
+(cd "$project" && "$PYTHON" -m release.package --verify "$package" --architecture "$architecture")
 
 mkdir -p "$here/.work/rootfs"
 stage=$(mktemp -d "$here/.work/rootfs/result.XXXXXX")
@@ -52,7 +59,8 @@ trap cleanup EXIT
 if [[ ${ORCHARD_BUILD_NATIVE:-0} == 1 ]]; then
   native_work=$(mktemp -d "$here/.work/rootfs/native.XXXXXX")
   "$here/assemble-rootfs" --root "$native_work/root" \
-    --output "$native_work/rootfs.tar.gz" --desktop "$desktop" --release "$release" --architecture "$architecture"
+    --output "$native_work/rootfs.tar.gz" --package "$package" --release "$release" --architecture "$architecture" \
+    ${local_packages:+--local-packages "$local_packages"}
   cp "$native_work/rootfs.tar.gz" "$native_work/rootfs.tar.gz.json" "$native_work/packages.lock" "$stage/"
 else
   if [[ -z "$builder_image" ]]; then
@@ -63,20 +71,23 @@ else
   volume_name="omarchy-a-rootfs-${stage##*/}-$$"
   "$podman" volume create "$volume_name" >/dev/null
   volume=$volume_name
-  "$podman" run --rm "${container_args[@]}" \
-    -v "$volume:/work:rw" \
-    -v "$project:/repo:ro" -v "$desktop:/inputs/desktop:ro" \
+  run_mounts=(-v "$volume:/work:rw" -v "$project:/repo:ro" -v "$package:/inputs/package:ro")
+  if [[ -n "$local_packages" ]]; then
+    run_mounts+=(-v "$local_packages:/inputs/local:ro")
+  fi
+  "$podman" run --rm "${container_args[@]}" "${run_mounts[@]}" \
     "$builder_image" \
     /repo/system/assemble-rootfs \
       --root /work/root --output /work/rootfs.tar.gz \
-      --desktop /inputs/desktop --release "$release" --architecture "$architecture"
+      --package /inputs/package --release "$release" --architecture "$architecture" \
+      ${local_packages:+--local-packages /inputs/local}
   # Drain the export through EOF, including tar's trailing zero padding.
   "$podman" run --rm "${container_args[@]}" --network none -v "$volume:/work:ro" \
     "$builder_image" \
     tar -C /work -cf - rootfs.tar.gz rootfs.tar.gz.json packages.lock \
     | tar -C "$stage" --ignore-zeros -xf -
 fi
-python3 - "$stage" "$architecture" <<'PY'
+"$PYTHON" - "$stage" "$architecture" <<'PY'
 import hashlib, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 archive = root / 'rootfs.tar.gz'

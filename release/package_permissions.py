@@ -10,7 +10,8 @@ import re
 import tarfile
 
 
-def parse_mtree(text):
+def parse_mtree(text, every=False):
+    """(path, record) of each setuid/setgid entry of a pacman MTREE; with EVERY, of every entry."""
     defaults = {}
     for line in text.replace('\\\n', '').splitlines():
         fields = line.split()
@@ -29,13 +30,24 @@ def parse_mtree(text):
             continue
         attributes = {**defaults, **attributes}
         mode = int(attributes.get('mode', '0'), 8)
-        if not mode & 0o6000:
+        if not every and not mode & 0o6000:
             continue
         name = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), fields[0])
         path = PurePosixPath(name)
         if path.is_absolute() or '..' in path.parts or '\0' in name or str(path) == '.':
             raise ValueError('Unsafe package permission path')
         kind = attributes.get('type')
+        if every:
+            if str(path).startswith('.') and len(path.parts) == 1:
+                continue  # the package's own metadata (.PKGINFO, .INSTALL, ...)
+            record = {'uid': int(attributes.get('uid', 0)), 'gid': int(attributes.get('gid', 0)),
+                      'mode': mode, 'type': kind}
+            if kind == 'file':
+                record['sha256'] = attributes.get('sha256digest', '')
+            elif kind == 'link':
+                record['link'] = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), attributes.get('link', ''))
+            yield str(path), record
+            continue
         if kind not in ('file', 'dir'):
             raise ValueError('Special permissions on unsupported package entry')
         record = {'uid': int(attributes['uid']), 'gid': int(attributes['gid']),
@@ -50,9 +62,16 @@ def parse_mtree(text):
 
 def privileged_entries(base):
     result = {}
+    journal_gid = None
     with tarfile.open(base, 'r|gz') as archive:
         for member in archive:
             name = member.name.removeprefix('./')
+            if name == 'etc/group' and member.isfile():
+                for group in archive.extractfile(member):
+                    fields = group.rstrip(b'\n').split(b':')
+                    if len(fields) == 4 and fields[0] == b'systemd-journal':
+                        journal_gid = int(fields[2])
+                        break
             if not (name.startswith('var/lib/pacman/local/') and name.endswith('/mtree') and member.isfile()):
                 continue
             if member.size > 16 * 1024 * 1024:
@@ -64,6 +83,11 @@ def privileged_entries(base):
                 if path in result and result[path] != record:
                     raise ValueError('Conflicting package permission metadata: ' + path)
                 result[path] = record
+    # The package creates the journal directory before sysusers allocates its
+    # group. The tmpfiles rule assigns the installed system's journal GID.
+    journal = result.get('var/log/journal')
+    if journal and journal['type'] == 'dir' and journal_gid is not None:
+        journal['gid'] = journal_gid
     sudo = result.get('usr/bin/sudo', {})
     if sudo.get('uid') != 0 or sudo.get('mode') != 0o4755:
         raise ValueError('Missing package-defined sudo privilege contract')

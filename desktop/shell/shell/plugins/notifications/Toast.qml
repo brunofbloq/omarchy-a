@@ -8,7 +8,6 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-import "Markup.js" as Markup
 import "Security.js" as Security
 import "Delivery.js" as Delivery
 import "Store.js" as Store
@@ -17,23 +16,24 @@ import "Icons.js" as Icons
 Item {
   id: card
 
-  property real fontScale: 1
-  property bool showCountdown: false
   property var row: ({})
-  property var iconOverrides: ({})          // slug -> file URL, from the service
   property var place: ({ y: 0, scale: 1, opacity: 1, z: 1, front: true, hidden: false })
   property var scene: null                   // owns the clock; without it the card stands still
   property bool expanded: false
   property bool sole: false                  // the only card on screen
   property bool paused: false
   property bool hovered: false
+  property bool selected: false              // the keyboard's card
   property double now: Date.now()
   property real cardWidth: Style.space(380)
-  property string actionsAlign: "right"      // right | left
-  property var snoozeOptions: []             // the daemon's, from settings
   property var actions: []                   // what the sender put on the wire
-  property bool deedsOpen: false
-  property bool menuOpen: false
+  // Orchard: the banner (one notification at a time, the default): the
+  // same card, drawn as the shell spec's banner instead of upstream's deck
+  // card. The deck (the Stack setting) keeps upstream's look.
+  property bool banner: false
+  // The sender takes an inline reply: its placeholder, else "".
+  property string reply: ""
+  signal replySent(string text)
 
   // The pointer in the deck's coordinates: the deck owns hover, so cards and
   // their buttons work out what is under it themselves.
@@ -49,32 +49,33 @@ Item {
         && localHoverY >= origin.y && localHoverY <= origin.y + item.height
   }
 
-  // "now", then minutes, then the clock time, then "yesterday", then the day.
+  // Nothing while it is fresh, then minutes, then the clock time, then
+  // "yesterday", then the day.
   function ago() {
     var t = Number(row.ts || 0) * 1000
     if (!t) return ""
     var s = Math.max(0, (now - t) / 1000)
-    if (s < 50) return I18n.t("notifications.now")
+    if (s < 300) return ""
     if (s < 3600) return I18n.t("notifications.minutesAgo").arg(I18n.formatNumber(Math.round(s / 60)))
     var then = new Date(t)
     var locale = Qt.locale(I18n.formatLocale)
     var sameDay = new Date(now).toDateString() === then.toDateString()
-    if (sameDay) return locale.toString(then, "HH:mm")
+    if (sameDay) return locale.toString(then, TimeFormat.time)
     var yest = new Date(now - 86400000).toDateString() === then.toDateString()
     if (yest) return I18n.t("notifications.yesterday")
     return locale.toString(then, "ddd")
   }
 
   // The card's only duration: crossfades inside its own edges.
-  readonly property int fade: 150
+  readonly property int fade: Style.duration(150)
 
   signal expired()
   signal activated()
   signal dismissed()
-  signal snoozeRequested(int seconds)
-  signal silenceRequested()
-  signal offerTaken(string kind, string value)
+  signal codeCopied(string code)
   signal actionInvoked(string identifier)
+  signal execInvoked(int index)
+  signal linkOpened()
 
   readonly property bool critical: row.urgency === 2
   readonly property color dimColor: Qt.darker(Commons.Color.notifications.text, 1.4)
@@ -89,15 +90,26 @@ Item {
   readonly property bool glyphLed: Delivery.summaryStartsWithGlyph(row.summary)
   readonly property real contentPaddingY: hasBody ? Style.space(10) : Style.space(7)
   // A card behind the front of a collapsed deck is a shape: the cards are
-  // translucent, so its text would read through the one in front.
-  readonly property bool showsContent: expanded || place.front
+  // translucent, so its text would read through the one in front. The text
+  // fades as the deck moves (opening, closing, a card arriving over it or
+  // leaving it the front) and jumps with it when a keypress skips the move.
+  // It goes out in half the time it comes in, so a card arriving over this one
+  // doesn't show both texts at once.
+  property real contentOpacity: expanded || place.front ? 1 : 0
+  Behavior on contentOpacity {
+    id: contentFade
+    enabled: !(card.scene && card.scene.jumping)
+    NumberAnimation {
+      duration: contentFade.targetValue > 0 ? card.fade : card.fade / 2
+      easing.type: Easing.OutCubic
+    }
+  }
 
   // The body opens in an open deck, or on hover when nothing else is on
   // screen. Never in a collapsed stack: every card there is drawn at the front
   // one's height, so a tall one would hang out of it.
   readonly property bool bodyOpen: expanded || (hovered && sole)
   readonly property int bodyLines: bodyOpen ? 8 : 2
-  readonly property int stands: place.count || 1     // how many this card speaks for
 
   // Every code the body carried; two or more have to say which they copy.
   readonly property var foundCodes: {
@@ -107,109 +119,53 @@ Item {
     return out
   }
 
-  // What the card found in its own text first, then the sender's actions.
+  // Buttons an Omarchy sender asked for (--action), as commands the shell runs.
+  readonly property var execActions: Security.parseExecActions(row.execActions) || []
+
+  // Every button, in Delivery.deeds' order, with the code labels translated.
   readonly property var allDeeds: {
-    var out = []
-    for (var c = 0; c < foundCodes.length; c++)
-      out.push({ kind: "code", value: foundCodes[c],
-                 label: foundCodes.length > 1 ? I18n.t("notifications.copyThisCode").arg(foundCodes[c])
-                                              : I18n.t("notifications.copyCode") })
-    if (String(row.link || ""))
-      out.push({ kind: row.meeting ? "meeting" : "link",
-                 label: row.meeting ? I18n.t("notifications.join") : I18n.t("notifications.openLink"),
-                 value: String(row.link) })
-    if (String(row.phone || ""))
-      out.push({ kind: "phone", label: I18n.t("notifications.copyNumber"), value: String(row.phone) })
-    for (var i = 0; i < actions.length; i++)
-      out.push({ kind: "action", label: String(actions[i].text || ""), value: String(actions[i].id) })
+    var out = Delivery.deeds(row, actions)
+    for (var i = 0; i < out.length; i++)
+      if (out[i].kind === "code")
+        out[i].label = foundCodes.length > 1 ? I18n.t("notifications.copyThisCode").arg(out[i].value)
+                                             : I18n.t("notifications.copyCode")
     return out
   }
 
-  // Marks on the headline rather than buttons: buttons cost height, and a
-  // collapsed deck draws every card at the tallest one's height.
+  // Marks on the headline. Buttons say for themselves that a card can be
+  // acted on; a verification code is marked even where they are hidden.
   readonly property var marks: {
     var out = []
     if (String(row.code || "")) out.push("\u{f0306}")
-    if (String(row.link || "")) out.push(row.meeting ? "\u{f0567}" : "\u{f0339}")
-    if (String(row.phone || "")) out.push("\u{f03f2}")
-    if (actions.length > 0) out.push("\u{f0cfd}")
-    return out
-  }
-
-  readonly property var moreDeed: ({ kind: "more", label: I18n.t("notifications.more"), value: "" })
-
-  // Measure the actual themed buttons: a fixed count overflows with larger
-  // fonts or longer action labels. Reserve More before admitting each action.
-  readonly property int fits: {
-    var widths = [], gap = deedRow.spacing, available = deedArea.width
-    for (var i = 0; i < deedMeasures.count; i++) {
-      var button = deedMeasures.itemAt(i)
-      if (button) widths.push(button.implicitWidth)
-    }
-    if (widths.length !== allDeeds.length) return 0
-    var total = 0
-    for (var k = 0; k < widths.length; k++) total += widths[k] + (k ? gap : 0)
-    if (total <= available) return widths.length
-    var used = moreMeasure.implicitWidth, count = 0
-    for (var j = 0; j < widths.length; j++) {
-      if (used + gap + widths[j] > available) break
-      used += gap + widths[j]
-      count++
-    }
-    return count
-  }
-  readonly property var deeds: allDeeds.slice(0, fits)
-  readonly property var spare: allDeeds.slice(fits)
-
-  Item {
-    visible: false
-    Repeater {
-      id: deedMeasures
-      model: card.allDeeds
-      DeedButton {
-        required property var modelData
-        deed: modelData
-        toast: card
-      }
-    }
-    DeedButton {
-      id: moreMeasure
-      deed: card.moreDeed
-      toast: card
-    }
-  }
-
-  readonly property var menuDeeds: {
-    var out = []
-    for (var i = 0; i < snoozeOptions.length; i++)
-      out.push({ kind: "snooze", label: String(snoozeOptions[i].menuLabel),
-                 value: Number(snoozeOptions[i].seconds) })
-    out.push({ kind: "silence", label: I18n.t("notifications.enableDnd"), value: 0 })
     return out
   }
 
   function doDeed(deed) {
     var kind = String(deed.kind || "")
-    if (kind === "more") { deedsOpen = !deedsOpen; return }
-    if (kind === "snooze") { menuOpen = false; snoozeRequested(Number(deed.value)); return }
-    if (kind === "silence") { menuOpen = false; silenceRequested(); return }
     if (kind === "action") { actionInvoked(String(deed.value)); return }
-    offerTaken(kind, String(deed.value))
-    takenKind = kind + ":" + String(deed.value)
+    if (kind === "exec") { execInvoked(Number(deed.value)); return }
+    codeCopied(String(deed.value))
+    copiedCode = String(deed.value)
     tick.restart()
   }
 
-  // "kind:value" of the last press, ticked for a moment: copying is silent.
-  property string takenKind: ""
-  Timer { id: tick; interval: 1400; onTriggered: card.takenKind = "" }
+  // The code last copied, ticked for a moment: copying is silent.
+  property string copiedCode: ""
+  Timer { id: tick; interval: 1400; onTriggered: card.copiedCode = "" }
 
-  // One ticker drives both the countdown and the expiry, so they cannot drift;
-  // pausing holds the remaining time rather than restarting it.
+  // Pausing holds the remaining time rather than restarting it.
   // An update (replaces_id) rewrites the row in place with a new arrival
   // time, and gets a fresh display period of its own duration. Its picture
   // may be new at the same path, so the image is read again too.
   property real remaining: Number(row.duration || 0)
-  readonly property bool ticking: Number(row.duration || 0) > 0 && !paused
+  readonly property bool ticking: Number(row.duration || 0) > 0 && !paused && !fingerHeld
+  // Orchard: a finger resting on the card, sliding it or just having thrown
+  // it holds its time, as a pointer over it does.
+  readonly property bool fingerHeld: fingerOn.active || swipe.active || fling !== ""
+  PointHandler {
+    id: fingerOn
+    acceptedDevices: PointerDevice.TouchScreen
+  }
   readonly property string arrival: String(row.ts) + ":" + String(row.duration)
   property bool reloading: false
   onArrivalChanged: {
@@ -219,8 +175,9 @@ Item {
     Qt.callLater(function() { card.reloading = false })
   }
 
+  // Coarse: nothing draws the time left, only the expiry needs it.
   Timer {
-    interval: 100
+    interval: 500
     repeat: true
     running: card.ticking && card.remaining > 0
     onTriggered: {
@@ -230,7 +187,7 @@ Item {
   }
 
   width: cardWidth
-  height: body.height
+  height: banner ? bannerBox.height : body.height
 
   LayoutMirroring.enabled: Commons.I18n.rightToLeft
   LayoutMirroring.childrenInherit: true
@@ -257,29 +214,169 @@ Item {
 
   // The height this card's *state* implies, a step function the deck lays out
   // from. Feeding a mid-animation height back into the layout stalls the stack.
-  readonly property real targetHeight: fixedHeight + deedArea.wanted
+  readonly property real targetHeight: banner ? bannerBox.implicitHeight : fixedHeight + deedArea.wanted
 
   // The height the scene says it is right now, on the way there.
   property real drawnHeight: targetHeight
 
-  onHoveredChanged: if (!hovered) menuOpen = false
-  onExpandedChanged: if (!expanded) menuOpen = false
 
   y: scene ? scene.at(row.key, "y") : 0
   z: place.z
   scale: scene ? scene.at(row.key, "scale") : 1
-  opacity: place.hidden ? 0 : (scene ? scene.at(row.key, "opacity") : 1)
+  opacity: (place.hidden ? 0 : (scene ? scene.at(row.key, "opacity") : 1)) * swipeFade * (1 - exit)
   transformOrigin: Item.Top
+
+  // Orchard: a finger takes the card along, up or to either side (down stays
+  // free for the notification center's pull). A clear swipe throws it away,
+  // a short one springs back; a tap still opens it. The mouse keeps
+  // upstream's close mark and right click.
+  readonly property bool gpu: Quickshell.env("QT_QUICK_BACKEND") !== "software"
+  property string swipeAxis: ""
+  // Where the drag stood when it took the touch: the direction is read from
+  // the way the finger goes after that, not from a jump on the first event.
+  property point swipeFrom: Qt.point(0, 0)
+  property bool swipeFromSet: false
+  property real swipeX: 0
+  property real swipeY: 0
+  // Gone within half its width: a card thrown aside does not sweep the screen.
+  readonly property real swipeFade: swipeAxis === "x" ? Math.max(0, 1 - Math.abs(swipeX) / (width * 0.5))
+    : swipeAxis === "y" ? Math.max(0, 1 + swipeY / Math.max(1, height)) : 1
+  transform: [
+    Translate { x: card.swipeX; y: card.swipeY },
+    // A banner's exit: it fades, shrinks to 97 % toward its top centre and
+    // drifts up a little, as the bar's popups go (at once in software).
+    Scale { origin.x: card.width / 2; origin.y: 0; xScale: 1 - 0.03 * card.exit; yScale: 1 - 0.03 * card.exit },
+    Translate { y: -Style.space(10) * card.exit }
+  ]
+  property real exit: 0
+  readonly property bool exiting: banner && place.leaving === true
+  readonly property real exitPad: Style.space(40)
+  // A sender updating it on its way out brings it back.
+  onExitingChanged: {
+    if (exiting) { if (gpu) exitRun.restart(); else exit = 1 }
+    else { exitRun.stop(); exit = 0 }
+  }
+  NumberAnimation {
+    id: exitRun
+    target: card; property: "exit"; from: 0; to: 1
+    duration: Style.duration(card.scene ? card.scene.bannerExit : 280)
+    // Even over its whole time: the arrival's strong ease-out did nearly all
+    // of it in the first fifth, so the banner seemed to drop out at once.
+    easing.type: Easing.InOutCubic
+  }
+
+  // What the banner shows of the sender's buttons and reply stays as it was
+  // once one is used (and while it leaves): the sender withdrawing the
+  // notification right after a reply must not collapse the card on its way.
+  property bool settled: false
+  property var shownActions: []
+  property string shownReply: ""
+  function keepShown() {
+    if (settled || exiting) return
+    shownActions = actions
+    shownReply = reply
+  }
+  onActionsChanged: keepShown()
+  onReplyChanged: keepShown()
+  Component.onCompleted: keepShown()
+  // Let go, the card keeps the finger's speed (the control center's way):
+  // thrown, it goes on at that speed, a little braked but never slower than
+  // it takes to leave, until it has faded out; kept, the control center's
+  // spring carries it back from where and as fast as it was moving.
+  property string fling: ""        // "away", "back" or ""
+  property real flingVelocity: 0   // px/s along the swipe's axis
+  function swipeEnded(velocity) {
+    var flick = Style.space(500)
+    var along = swipeAxis === "x" ? velocity.x : velocity.y
+    var away = swipeAxis === "x"
+      ? Math.abs(swipeX) > width * 0.35 || Math.abs(velocity.x) > flick
+      : swipeAxis === "y" && (swipeY < -height * 0.4 || velocity.y < -flick)
+    if (!gpu) {
+      if (away) card.dismissed()
+      else { swipeX = 0; swipeY = 0; swipeAxis = "" }
+      return
+    }
+    if (away) {
+      var position = swipeAxis === "x" ? swipeX : swipeY
+      var direction = swipeAxis === "y" ? -1 : (position + along * 0.05 >= 0 ? 1 : -1)
+      flingVelocity = direction * Math.max(Math.abs(along), Style.space(900))
+      fling = "away"
+    } else {
+      flingVelocity = swipeAxis === "x" || swipeAxis === "y" ? along : 0
+      fling = "back"
+    }
+  }
+  FrameAnimation {
+    running: card.fling !== ""
+    onTriggered: {
+      var elapsed = Math.min(frameTime, 0.05)
+      var steps = Math.max(1, Math.ceil(elapsed / (1 / 240)))
+      var dt = elapsed / steps
+      var horizontal = card.swipeAxis === "x"
+      var position = horizontal ? card.swipeX : card.swipeY
+      var velocity = card.flingVelocity
+      for (var i = 0; i < steps; i++) {
+        if (card.fling === "away") {
+          var floor = Style.space(900)
+          velocity *= Math.pow(0.35, dt)
+          if (Math.abs(velocity) < floor) velocity = (velocity < 0 ? -1 : 1) * floor
+        } else {
+          var stiffness = 260
+          var damping = 2 * Math.sqrt(stiffness) * 0.85
+          velocity += (-stiffness * position - damping * velocity) * dt
+        }
+        position += velocity * dt
+      }
+      card.flingVelocity = velocity
+      if (horizontal) card.swipeX = position; else card.swipeY = position
+      if (card.fling === "away") {
+        if (card.swipeFade <= 0) { card.fling = ""; card.dismissed() }
+      } else if (Math.abs(position) < 0.5 && Math.abs(velocity) < Style.space(10)) {
+        card.swipeX = 0; card.swipeY = 0; card.swipeAxis = ""; card.fling = ""
+      }
+    }
+  }
+  DragHandler {
+    id: swipe
+    target: null
+    acceptedDevices: PointerDevice.TouchScreen
+    grabPermissions: PointerHandler.CanTakeOverFromItems | PointerHandler.CanTakeOverFromHandlersOfDifferentType
+    onActiveChanged: {
+      if (active) {
+        card.fling = ""
+        card.swipeAxis = ""
+        card.swipeFromSet = false
+      } else if (card.swipeAxis !== "") {
+        card.swipeEnded(centroid.velocity)
+      }
+    }
+    onTranslationChanged: {
+      if (!active) return
+      if (!card.swipeFromSet) {
+        card.swipeFrom = Qt.point(translation.x, translation.y)
+        card.swipeFromSet = true
+        return
+      }
+      var tx = translation.x - card.swipeFrom.x, ty = translation.y - card.swipeFrom.y
+      if (card.swipeAxis === "") {
+        if (Math.abs(tx) < dragThreshold && Math.abs(ty) < dragThreshold) return
+        card.swipeAxis = Math.abs(tx) >= Math.abs(ty) ? "x" : (ty < 0 ? "y" : "down")
+      }
+      if (card.swipeAxis === "x") card.swipeX = tx
+      else if (card.swipeAxis === "y") card.swipeY = Math.min(0, ty)
+    }
+  }
 
   // `visible` is deliberately unbound: anything derived from layout output
   // (opacity, place.hidden) closes a binding loop through `heights`. A hidden
   // card is at opacity 0 and costs no drawing; `enabled` refuses the pointer.
-  enabled: !place.hidden
+  enabled: !place.hidden && !place.leaving
 
   // BorderSurface keeps gradients and per-side border widths; content below is
   // inset by those exact widths.
   BorderSurface {
     id: plate
+    visible: !card.banner
     width: body.width
     height: body.height
     radius: Style.cornerRadius
@@ -288,9 +385,316 @@ Item {
                                    Math.max(1, Style.space(2)))
   }
 
-  // No offscreen layer, so the ticking countdown does not force a repaint.
+  // The keyboard's card is tinted with the theme's hover fill, buttons and all.
+  Rectangle {
+    anchors.fill: plate
+    anchors { leftMargin: plate.borderLeft; rightMargin: plate.borderRight
+              topMargin: plate.borderTop; bottomMargin: plate.borderBottom }
+    visible: card.selected && !card.banner
+    color: Style.hoverFillFor(Commons.Color.notifications.text, Commons.Color.accent)
+  }
+
+  // ----------------------------------------------------------- the banner
+  //
+  // Square, opaque (without blur translucency only muddies the text, and
+  // opaque is cheaper to draw in software), a thin outline and a soft
+  // shadow. The app's icon, a bold title with the time at its end, the body;
+  // the app's name only when there is no icon to tell where it came from.
+  // Only the sender's own non-default actions as buttons, and its inline
+  // reply when it takes one.
+  readonly property bool bannerHasIcon: thumb.pictured || thumb.glyphed
+  // While it leaves the banner is drawn once, shadow and all, into a texture
+  // that is only faded and scaled, as the control center when it moves:
+  // faded part by part, its shadow would show through the card halfway, and
+  // redrawn every frame it would stutter in software OpenGL. The layer has
+  // the shadow's room around the card, so nothing is squeezed into it.
+  Item {
+    id: bannerLayer
+    visible: card.banner
+    x: -card.exitPad
+    y: -card.exitPad
+    width: card.width + 2 * card.exitPad
+    height: bannerBox.height + 2 * card.exitPad
+    // Also while a finger slides it, it is thrown or it springs back.
+    layer.enabled: card.gpu && (card.exiting || card.swipeAxis !== "" || card.fling !== "")
+    layer.smooth: true
+
+    Rectangle {
+      id: bannerShadow
+      visible: card.banner && card.gpu
+      anchors.fill: bannerBox
+      color: "black"
+      layer.enabled: visible
+      layer.effect: MultiEffect {
+        shadowEnabled: true
+        shadowColor: Qt.rgba(0, 0, 0, 0.35)
+        shadowVerticalOffset: Style.space(10)
+        shadowBlur: 1.0
+        blurMax: Style.space(28)
+      }
+    }
+    Rectangle {
+      id: bannerBox
+      visible: card.banner
+      x: card.exitPad
+      y: card.exitPad
+      width: card.width
+      implicitHeight: bannerColumn.implicitHeight + Style.space(24)
+      height: implicitHeight
+      readonly property color plain: Commons.Color.notifications.background
+      color: Qt.rgba(plain.r, plain.g, plain.b, 1)
+      // The theme's outline for idle controls (normal-border), as on the
+      // banner's own buttons and reply field.
+      // One device pixel: a whole point read as a frame rather than an edge.
+      border.width: Style.normalBorderWidth > 0 ? 1 / Screen.devicePixelRatio : 0
+      border.color: Style.normalBorderFor(Commons.Color.notifications.text, Commons.Color.accent)
+
+      Column {
+        id: bannerColumn
+        // Behind the front of a collapsed stack a card is a shape: its words
+        // fade as upstream's do (contentOpacity).
+        opacity: card.contentOpacity
+        x: Style.space(12)
+        y: Style.space(12)
+        width: parent.width - Style.space(26)
+        spacing: Style.space(10)
+
+        Row {
+          width: parent.width
+          spacing: Style.space(12)
+          readonly property real iconSize: card.width < Style.space(380) ? Style.space(36) : Style.space(40)
+
+          // Without an icon, a quiet square with a bell keeps the text in line.
+          Item {
+            id: bannerIcon
+            width: parent.iconSize
+            height: width
+            Rectangle {
+              anchors.fill: parent
+              visible: !card.bannerHasIcon
+              color: Util.alpha(Commons.Color.notifications.text, 0.08)
+              Text {
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: "󰂚"
+                color: card.dimColor
+                font.family: Style.font.family
+                font.pixelSize: Style.font.title
+              }
+            }
+            Image {
+              anchors.fill: parent
+              visible: thumb.pictured
+              source: card.banner && thumb.pictured ? thumb.best : ""
+              fillMode: thumb.photo ? Image.PreserveAspectCrop : Image.PreserveAspectFit
+              sourceSize.width: width * Screen.devicePixelRatio
+              sourceSize.height: height * Screen.devicePixelRatio
+              asynchronous: true
+            }
+            Text {
+              anchors.centerIn: parent
+              visible: !thumb.pictured && thumb.glyphed
+              textFormat: Text.PlainText
+              text: String(card.row.glyph || "")
+              color: Commons.Color.notifications.text
+              font.family: Delivery.omarchyGlyph(card.row.glyph) ? "omarchy" : Style.font.family
+              font.pixelSize: Style.font.displayLarge
+            }
+          }
+
+          Column {
+            width: parent.width - (bannerIcon.visible ? bannerIcon.width + parent.spacing : 0)
+            spacing: Style.space(3)
+
+            Item {
+              width: parent.width
+              height: bannerTitle.implicitHeight
+              Text {
+                id: bannerTitle
+                width: parent.width - bannerWhen.width - Style.space(8)
+                textFormat: Text.PlainText
+                text: card.redacted ? I18n.t("notifications.redactedSummary") : String(card.row.summary || "")
+                color: Commons.Color.notifications.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.title
+                font.bold: true
+                elide: Text.ElideRight
+              }
+              Row {
+                id: bannerWhen
+                anchors.right: parent.right
+                anchors.verticalCenter: bannerTitle.verticalCenter
+                spacing: Style.space(6)
+                Text {
+                  visible: !card.bannerHasIcon && !card.anonymous
+                  textFormat: Text.PlainText
+                  text: String(card.row.source || card.row.app || "")
+                  color: card.dimColor
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                }
+                Text {
+                  visible: !bannerClose.visible
+                  textFormat: Text.PlainText
+                  text: card.ago() || I18n.t("agents.durationNow")
+                  color: card.dimColor
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                }
+                // With a mouse: the close mark over the card, in the time's place.
+                Text {
+                  id: bannerClose
+                  visible: card.hovered && !(card.scene && card.scene.keyboardMode)
+                  textFormat: Text.PlainText
+                  text: "✕"
+                  color: bannerCloseArea.containsMouse ? Commons.Color.notifications.text : card.dimColor
+                  font.pixelSize: Style.font.subtitle
+                  MouseArea {
+                    id: bannerCloseArea
+                    anchors.fill: parent
+                    anchors.margins: -Style.space(6)
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: card.dismissed()
+                  }
+                }
+              }
+            }
+
+            Text {
+              width: parent.width
+              visible: card.hasBody
+              textFormat: Text.StyledText
+              text: card.redacted ? I18n.t("notifications.redactedBody") : String(card.row.bodyRich || "")
+              color: card.bodyColor
+              linkColor: Commons.Color.accent
+              font.family: Style.font.family
+              font.pixelSize: Style.font.subtitle
+              wrapMode: Text.Wrap
+              maximumLineCount: 3
+              elide: Text.ElideRight
+              onLinkActivated: function(url) { card.linkOpened(); Security.openExternalUrl(url) }
+            }
+          }
+        }
+
+        // The sender's own buttons, under the text.
+        Row {
+          visible: card.shownActions.length > 0
+          x: bannerIcon.visible ? bannerIcon.width + Style.space(12) : 0
+          width: parent.width - x
+          spacing: Style.space(8)
+          Repeater {
+            model: card.banner ? card.shownActions : []
+            Rectangle {
+              required property var modelData
+              width: (parent.width - parent.spacing * (card.shownActions.length - 1)) / card.shownActions.length
+              height: Style.space(34)
+              color: "transparent"
+              border.width: 1
+              border.color: Style.normalBorderFor(Commons.Color.notifications.text, Commons.Color.accent)
+              scale: actionArea.pressed ? 0.96 : 1
+              Text {
+                anchors.centerIn: parent
+                width: parent.width - Style.space(12)
+                horizontalAlignment: Text.AlignHCenter
+                textFormat: Text.PlainText
+                text: String(parent.modelData.text || "")
+                color: Commons.Color.notifications.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.subtitle
+                elide: Text.ElideRight
+              }
+              MouseArea {
+                id: actionArea
+                anchors.fill: parent
+                onClicked: { card.settled = true; card.actionInvoked(String(parent.modelData.id)) }
+              }
+            }
+          }
+        }
+
+        // The inline reply, when the sender takes one.
+        Row {
+          visible: card.shownReply !== ""
+          x: bannerIcon.visible ? bannerIcon.width + Style.space(12) : 0
+          width: parent.width - x
+          spacing: Style.space(8)
+          Rectangle {
+            width: parent.width - sendBox.width - parent.spacing
+            height: Style.space(34)
+            color: Util.alpha(Commons.Color.background, 0.7)
+            border.width: 1
+            border.color: replyInput.activeFocus && card.scene && card.scene.replying ? Commons.Color.accent : Style.normalBorderFor(Commons.Color.notifications.text, Commons.Color.accent)
+            TextInput {
+              id: replyInput
+              anchors.fill: parent
+              anchors.leftMargin: Style.space(10)
+              anchors.rightMargin: Style.space(10)
+              verticalAlignment: TextInput.AlignVCenter
+              color: Commons.Color.notifications.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              clip: true
+              Connections {
+                target: card.scene
+                function onReplyingChanged() {
+                  if (!card.scene.replying && !card.scene.replyPaused && replyInput.activeFocus) replyInput.focus = false
+                }
+              }
+              onAccepted: if (text.trim() !== "") { card.settled = true; card.replySent(text) }
+              Keys.onEscapePressed: { text = ""; if (card.scene) card.scene.endReply() }
+              Component.onDestruction: if (activeFocus && card.scene) card.scene.endReply()
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: parent.text === ""
+                textFormat: Text.PlainText
+                text: card.shownReply
+                color: card.dimColor
+                font: parent.font
+              }
+            }
+            // A finger's tap opens the on-screen keyboard as well; a mouse
+            // click does not (there is a keyboard then).
+            Item {
+              anchors.fill: parent
+              visible: !(card.scene && card.scene.replying)
+              TapHandler {
+                onTapped: function(point) {
+                  if (card.scene) card.scene.beginReply(point.device.type === PointerDevice.TouchScreen)
+                  replyInput.forceActiveFocus()
+                }
+              }
+            }
+          }
+          Rectangle {
+            id: sendBox
+            width: Style.space(34)
+            height: Style.space(34)
+            color: Commons.Color.accent
+            scale: sendArea.pressed ? 0.96 : 1
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: "\uf1d8"
+              color: Commons.Color.background
+              font.family: Style.font.family
+              font.pixelSize: Style.font.title
+            }
+            MouseArea {
+              id: sendArea
+              anchors.fill: parent
+              onClicked: if (replyInput.text.trim() !== "") { card.settled = true; card.replySent(replyInput.text) }
+            }
+          }
+        }
+      }
+    }
+  }
+
   Item {
     id: body
+    visible: !card.banner
     width: parent.width
     height: card.drawnHeight
 
@@ -317,8 +721,7 @@ Item {
         height: width > 0 ? (compact ? glyphText.implicitHeight : slot) : 0
         visible: width > 0
         y: Math.max(0, (card.restingBlock - height) / 2)
-        opacity: card.showsContent ? 1 : 0
-        Behavior on opacity { NumberAnimation { duration: card.fade } }
+        opacity: card.contentOpacity
 
         function entryIcon(icon) {
           var value = String(icon || "")
@@ -331,9 +734,8 @@ Item {
         readonly property string sent: /^image:\/\/qsimage\/[0-9]+\/[0-9]+$/.test(String(card.row.image || ""))
                                        ? String(card.row.image) : Security.localImageUrl(card.row.image)
 
-        // Best first: the sender's picture, then your override for the source,
-        // then the icon theme, then a desktop entry's icon (Icons.candidates
-        // has the names). A file that will not load gives way to the next.
+        // Best first: the sender's picture, then the icon theme, then a
+        // desktop entry's icon (Icons.candidates has the names). A file that will not load gives way to the next.
         function firstOf(names, look) {
           for (var i = 0; i < names.length; i++) {
             var found = look(names[i])
@@ -344,8 +746,10 @@ Item {
         readonly property var sources: {
           var appsRevision = DesktopEntries.applications.values.length
           var want = Icons.candidates(card.row)
-          var found = [sent,
-            firstOf(want.overrides, function(name) { return card.iconOverrides[name] || "" }),
+          // Orchard: the launcher's drawing of the app (the icon set's, in
+          // the theme's colours) before the icon theme's.
+          var drawn = card.scene && card.scene.appIconFor ? card.scene.appIconFor(want.themed, want.entries) : ""
+          var found = [sent, drawn,
             firstOf(want.themed, function(name) { return Quickshell.iconPath(name, true) }),
             firstOf(want.entries, function(name) {
               var entry = DesktopEntries.heuristicLookup(name)
@@ -372,7 +776,7 @@ Item {
             text: String(card.row.source || card.row.app || "?").substring(0, 1).toUpperCase()
             color: card.dimColor
             font.family: Style.font.family
-            font.pixelSize: Style.font.body * card.fontScale
+            font.pixelSize: Style.font.body
             font.weight: Font.DemiBold
           }
         }
@@ -384,8 +788,8 @@ Item {
           visible: thumb.glyphed
           text: String(card.row.glyph || "")
           color: Commons.Color.notifications.text
-          font.family: Style.font.family
-          font.pixelSize: (thumb.compact ? Style.font.icon : Style.font.displayLarge) * card.fontScale
+          font.family: Delivery.omarchyGlyph(card.row.glyph) ? "omarchy" : Style.font.family
+          font.pixelSize: (thumb.compact ? Style.font.icon : Style.font.displayLarge)
         }
 
         Image {
@@ -433,14 +837,12 @@ Item {
         width: layout.width - (thumb.visible ? thumb.width + layout.spacing : 0)
         spacing: Style.space(3)
 
-        // Title, marks, how many this one stands for, and when it arrived.
+        // Title, marks, and when it arrived.
         Item {
           id: headline
           width: parent.width
-          height: Math.max(title.implicitHeight, rightSide.height,
-                           badge.visible ? badge.height : 0)
-          opacity: card.showsContent ? 1 : 0
-          Behavior on opacity { NumberAnimation { duration: card.fade } }
+          height: Math.max(title.implicitHeight, rightSide.height)
+          opacity: card.contentOpacity
 
           Text {
             textFormat: Text.PlainText
@@ -448,13 +850,12 @@ Item {
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
             width: Math.max(1, parent.width - rightSide.width
-                   - (badge.visible ? badge.width + Style.space(6) : 0)
                    - (titleMarks.visible ? titleMarks.width + Style.space(7) : 0)
                    - Style.space(8))
             text: card.redacted ? I18n.t("notifications.redactedSummary") : String(card.row.summary || "")
-            color: card.critical ? Commons.Color.urgent : Commons.Color.notifications.text
+            color: Commons.Color.notifications.text
             font.family: "Liberation Sans"
-            font.pixelSize: Style.font.title * card.fontScale
+            font.pixelSize: Style.font.title
             font.bold: true
             wrapMode: Text.Wrap
             maximumLineCount: card.bodyOpen ? 8 : 3
@@ -481,32 +882,8 @@ Item {
                 color: Commons.Color.notifications.text
                 opacity: 0.9
                 font.family: Style.font.family
-                font.pixelSize: Style.font.body * card.fontScale
+                font.pixelSize: Style.font.body
               }
-            }
-          }
-
-          Rectangle {
-            id: badge
-            // The row, not the time inside it: Qt only anchors to siblings.
-            anchors.right: rightSide.left
-            anchors.rightMargin: Style.space(6)
-            anchors.verticalCenter: title.verticalCenter
-            visible: card.stands > 1
-            width: badgeText.implicitWidth + Style.spacing.sm * 2
-            height: badgeText.implicitHeight + Style.spacing.xxs * 2
-            radius: Style.cornerRadius
-            color: Style.normalFillFor(Commons.Color.notifications.text, card.accentColor,
-                                       Commons.Color.urgent)
-
-            Text {
-              textFormat: Text.PlainText
-              id: badgeText
-              anchors.centerIn: parent
-              text: I18n.formatNumber(card.stands)
-              color: card.dimColor
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption * card.fontScale
             }
           }
 
@@ -516,8 +893,8 @@ Item {
             anchors.verticalCenter: title.verticalCenter
             spacing: Style.space(5)
 
-            // The time and the close mark share one square and crossfade on
-            // hover, so nothing in the headline moves.
+            // The time and the hover close mark share one square and
+            // crossfade, so nothing in the headline moves.
             Item {
               width: Math.max(stamp.implicitWidth, shut.implicitWidth)
               height: Math.max(stamp.implicitHeight, shut.implicitHeight)
@@ -532,20 +909,21 @@ Item {
                 opacity: card.hovered ? 0 : 1
                 visible: opacity > 0.01
                 font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall * card.fontScale
-                Behavior on opacity { NumberAnimation { duration: card.fade } }
+                font.pixelSize: Style.font.bodySmall
+                Behavior on opacity { NumberAnimation { duration: card.fade; easing.type: Easing.InOutQuad } }
               }
 
               Item {
                 id: shut
-                anchors.centerIn: parent
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
                 implicitWidth: closeMark.implicitWidth + Style.space(6)
                 implicitHeight: closeMark.implicitHeight
-                readonly property bool hot: card.pointerOver(shut)
                 enabled: card.hovered
                 opacity: card.hovered ? 1 : 0
                 visible: opacity > 0.01
-                Behavior on opacity { NumberAnimation { duration: card.fade } }
+                readonly property bool hot: card.pointerOver(shut)
+                Behavior on opacity { NumberAnimation { duration: card.fade; easing.type: Easing.InOutQuad } }
 
                 Text {
                   id: closeMark
@@ -553,18 +931,14 @@ Item {
                   textFormat: Text.PlainText
                   text: "✕"
                   color: shut.hot ? Commons.Color.notifications.text : card.dimColor
-                  font.pixelSize: Math.round(Style.font.caption * 1.44 * card.fontScale)
+                  font.pixelSize: Math.round(Style.font.caption * 1.44)
                 }
 
                 MouseArea {
                   anchors.fill: parent
                   anchors.margins: -Style.space(3)
-                  acceptedButtons: Qt.LeftButton | Qt.RightButton
                   cursorShape: Qt.PointingHandCursor
-                  onClicked: function(mouse) {
-                    if (mouse.button === Qt.RightButton) card.menuOpen = !card.menuOpen
-                    else card.dismissed()
-                  }
+                  onClicked: card.dismissed()
                 }
               }
             }
@@ -574,143 +948,93 @@ Item {
         FontMetrics {
           id: metrics
           font.family: "Liberation Sans"
-          font.pixelSize: Style.font.title * card.fontScale
+          font.pixelSize: Style.font.title
         }
 
-        // Rich text cannot elide, so a body over the current line cap is
-        // flattened into the plain rendering, which can end in an ellipsis.
-        Item {
+        // StyledText, not RichText: it covers the tags Markup lets through,
+        // keeps links clickable, and can still end a long body in an ellipsis.
+        Text {
           id: bodyBox
-          clip: true
           width: parent.width
-          // Laid-out height, never lineCount: in RichText mode lineCount counts
-          // paragraphs, not wrapped lines.
-          readonly property real lineH: Math.max(1, metrics.height)
-          readonly property real cap: lineH * card.bodyLines
-          // A body a hair over the cap is worth one more pixel, not flattening.
-          readonly property bool overflow: rich.contentHeight > cap + lineH * 0.4
-          readonly property real shown: overflow ? plain.contentHeight : rich.contentHeight
-          // Not clamped to `cap`: plain.maximumLineCount enforces the limit, and
-          // clamping to the arithmetic slices the last line instead of eliding.
-          height: Math.ceil(shown)
-
           // The closed height, read only by the icon so it does not move.
-          readonly property real restHeight:
-              Math.min(Math.ceil(lineH * 2), Math.ceil(rich.contentHeight))
+          readonly property real restHeight: Math.ceil(Math.max(1, metrics.height) * Math.min(2, lineCount))
           visible: card.hasBody
-          opacity: card.showsContent ? 1 : 0
-          Behavior on opacity { NumberAnimation { duration: card.fade } }
+          opacity: card.contentOpacity
 
-          Text {
-            id: rich
-            width: parent.width
-            visible: !bodyBox.overflow
-            textFormat: Text.RichText
-            text: card.redacted ? I18n.t("notifications.redactedBody") : Markup.colourLinks(String(card.row.bodyRich || card.row.body || ""),
-                                     String(Commons.Color.notifications.countdown))
-            color: card.bodyColor
-            font.family: "Liberation Sans"
-            font.pixelSize: Style.font.title * card.fontScale
-            wrapMode: Text.Wrap
-            // Second gate: Markup already drops anchors it will not vouch for.
-            onLinkActivated: function(url) {
-              Security.openExternalUrl(url)
-            }
-          }
-
-          Text {
-            textFormat: Text.PlainText
-            id: plain
-            width: parent.width
-            visible: bodyBox.overflow
-            text: card.redacted ? I18n.t("notifications.redactedBody") : String(card.row.bodyLine || card.row.body || "")
-            color: card.bodyColor
-            font.family: "Liberation Sans"
-            font.pixelSize: Style.font.title * card.fontScale
-            wrapMode: Text.Wrap
-            maximumLineCount: card.bodyLines
-            elide: Text.ElideRight
-          }
-        }
-
-        // The space under the body does one job at a time: the right-click
-        // menu, the "More" list, or the button row. Lists are drawn in the
-        // card, not as popups, because the surface is clipped. The row shows
-        // only under the pointer in an open deck.
-        Item {
-          id: deedArea
-          width: parent.width
-
-          readonly property string mode: card.menuOpen ? "menu"
-                                       : card.deedsOpen ? "list"
-                                       : (card.hovered && card.expanded
-                                          && card.allDeeds.length > 0) ? "row" : ""
-
-          readonly property real contentHeight: mode === "menu" ? menuColumn.implicitHeight
-                                              : mode === "list" ? deedColumn.implicitHeight
-                                              : mode === "row" ? deedRow.implicitHeight : 0
-          // What the state asks for; the drawn height is whatever slack the
-          // scene has given the card so far.
-          readonly property real wanted: mode === "" ? 0 : contentHeight + Style.space(7)
-          height: Math.max(0, card.drawnHeight - card.fixedHeight)
-          visible: height > 0
-          clip: true
-
-          Row {
-            id: deedRow
-            anchors.bottom: parent.bottom
-            anchors.right: card.actionsAlign === "right" ? parent.right : undefined
-            anchors.left: card.actionsAlign === "right" ? undefined : parent.left
-            spacing: Style.space(6)
-            opacity: deedArea.mode === "row" ? 1 : 0
-            visible: opacity > 0.01
-            Behavior on opacity { NumberAnimation { duration: card.fade } }
-
-            Repeater {
-              model: card.deeds
-              DeedButton {
-                required property var modelData
-                deed: modelData
-                toast: card
-              }
-            }
-
-            DeedButton {
-              visible: card.spare.length > 0
-              deed: card.moreDeed
-              toast: card
-            }
-          }
-
-          DeedList {
-            id: deedColumn
-            shown: deedArea.mode === "list"
-            deedModel: card.deedsOpen ? card.allDeeds : []
-          }
-
-          DeedList {
-            id: menuColumn
-            shown: deedArea.mode === "menu"
-            deedModel: card.menuOpen ? card.menuDeeds : []
-          }
+          textFormat: Text.StyledText
+          text: card.redacted ? I18n.t("notifications.redactedBody") : String(card.row.bodyRich || "")
+          color: card.bodyColor
+          linkColor: Commons.Color.notifications.countdown
+          font.family: "Liberation Sans"
+          font.pixelSize: Style.font.title
+          wrapMode: Text.Wrap
+          maximumLineCount: card.bodyLines
+          elide: Text.ElideRight
+          // Second gate: Markup already drops anchors it will not vouch for.
+          onLinkActivated: function(url) { card.linkOpened(); Security.openExternalUrl(url) }
         }
       }
     }
 
-    // Optional visual countdown. The expiry clock runs either way.
-    BorderSurface {
-      visible: card.showCountdown && card.row.duration > 0 && card.place.front
-               && card.remaining > 0 && !card.expanded
-      anchors { left: parent.left; bottom: parent.bottom
-                leftMargin: plate.contentLeftInset + Style.space(7)
-                bottomMargin: plate.contentBottomInset }
-      height: Style.spacing.hairline
-      radius: Style.cornerRadius
-      color: card.accentColor
-      borderSpec: Border.none()
-      width: visible ? Math.max(0, (body.width - plate.contentLeftInset
-                                    - plate.contentRightInset - Style.space(14))
-                                   * (card.remaining / Math.max(1, card.row.duration))) : 0
+    // The buttons, as a bar along the card's bottom edge: a hairline above,
+    // equal segments split by hairlines, three to a line, and a short last line
+    // stretched across. Drawn in the card because the surface is clipped. In
+    // an open deck only the card under the pointer, or the keyboard, has them;
+    // otherwise the front card of each deck does.
+    Item {
+      id: deedArea
+      anchors { left: parent.left; right: parent.right; bottom: parent.bottom
+                leftMargin: plate.borderLeft; rightMargin: plate.borderRight
+                bottomMargin: plate.borderBottom }
+
+      readonly property bool shown: card.allDeeds.length > 0 && (card.expanded ? card.hovered : card.place.front)
+      readonly property int columns: Math.max(1, Math.min(3, card.allDeeds.length))
+      readonly property int rows: Math.ceil(card.allDeeds.length / columns)
+      readonly property real rule: 1
+      readonly property color ruleColor: Qt.rgba(card.dimColor.r, card.dimColor.g, card.dimColor.b, 0.35)
+      readonly property real segmentHeight: Style.spacing.controlHeight + Style.space(6)
+      readonly property real barHeight: rows * (rule + segmentHeight)
+      // What the state asks for; the drawn height is whatever slack the
+      // scene has given the card so far.
+      readonly property real wanted: shown ? barHeight : 0
+      height: Math.max(0, card.drawnHeight - card.fixedHeight)
+      visible: height > 0
+      clip: true
+
+      Item {
+        id: deedRow
+        anchors.bottom: parent.bottom
+        width: parent.width
+        height: deedArea.barHeight
+        opacity: deedArea.shown ? 1 : 0
+        visible: opacity > 0.01
+        Behavior on opacity { NumberAnimation { duration: card.fade; easing.type: Easing.InOutQuad } }
+
+        Repeater {
+          model: card.allDeeds
+          DeedButton {
+            required property var modelData
+            required property int index
+            readonly property int line: Math.floor(index / deedArea.columns)
+            readonly property int slot: index % deedArea.columns
+            readonly property int perLine: line < deedArea.rows - 1 ? deedArea.columns
+                                           : card.allDeeds.length - line * deedArea.columns
+            // Where the segment starts in reading order; the first action
+            // sits on the right in a right-to-left language.
+            readonly property real start: Math.round(slot * deedRow.width / perLine)
+            deed: modelData
+            toast: card
+            hint: card.selected && index < 9 ? String(index + 1) : ""
+            rule: deedArea.rule
+            ruleColor: deedArea.ruleColor
+            leftRule: slot > 0
+            width: Math.round((slot + 1) * deedRow.width / perLine) - start
+            x: card.LayoutMirroring.enabled ? deedRow.width - start - width : start
+            y: line * (deedArea.rule + deedArea.segmentHeight)
+            height: deedArea.rule + deedArea.segmentHeight
+          }
+        }
+      }
     }
 
     // Under the content (z: -1) so buttons get their clicks first; anything
@@ -724,33 +1048,8 @@ Item {
       cursorShape: Qt.PointingHandCursor
 
       onClicked: function(mouse) {
-        if (mouse.button === Qt.RightButton) { card.menuOpen = !card.menuOpen; return }
-        // The surface takes no keyboard focus, so a click is the way out of the menu.
-        if (card.menuOpen) { card.menuOpen = false; return }
-        if (mouse.button === Qt.MiddleButton) card.dismissed()
-        else card.activated()
-      }
-    }
-  }
-
-  component DeedList: Column {
-    id: list
-    property bool shown: false
-    property var deedModel: []
-    anchors.bottom: parent.bottom
-    width: parent.width
-    spacing: Style.space(4)
-    opacity: list.shown ? 1 : 0
-    visible: opacity > 0.01
-    Behavior on opacity { NumberAnimation { duration: card.fade } }
-
-    Repeater {
-      model: list.deedModel
-      DeedButton {
-        required property var modelData
-        deed: modelData
-        toast: card
-        wide: true
+        if (mouse.button === Qt.LeftButton) card.activated()
+        else card.dismissed()
       }
     }
   }

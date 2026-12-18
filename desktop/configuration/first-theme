@@ -1,10 +1,10 @@
 #!/bin/bash
 # Per-user first-start initialization, before labwc/Quickshell/keyboard map.
 set -euo pipefail
-export OMARCHY_PATH=${OMARCHY_PATH:-$HOME/.local/share/omarchy-ipad}
+export OMARCHY_PATH=${OMARCHY_PATH:-/usr/share/omarchy}
 export PATH=/usr/local/bin:/usr/bin
 state="$HOME/.local/state/omarchy/current"
-source_theme="$OMARCHY_PATH/themes/jade-horse"
+source_theme="$OMARCHY_PATH/themes/tokyo-night"
 [[ -s "$source_theme/colors.toml" && -d "$source_theme/backgrounds" ]] || exit 1
 mkdir -p "$state" "$HOME/.local/share/themes/Omarchy-Current/labwc"
 if [[ ! -s "$state/theme.name" ]]; then
@@ -15,34 +15,50 @@ if [[ ! -s "$state/theme.name" ]]; then
   omarchy-theme-set-templates
   [[ -s "$state/next-theme/shell.toml" && -s "$state/next-theme/foot.ini" ]] || exit 1
   mv "$state/next-theme" "$state/theme"
-  printf '%s\n' 'jade-horse' > "$state/theme.name"
+  printf '%s\n' 'tokyo-night' > "$state/theme.name"
   background=$(find "$state/theme/backgrounds" -maxdepth 1 -type f -name '*.webp' -printf '%f\n' | sort | head -n1)
   [[ -n "$background" ]] || exit 1
   ln -s "$state/theme/backgrounds/$background" "$state/background"
-  python3 "$OMARCHY_PATH/render-labwc-theme.py" "$state/theme/colors.toml" "$state/theme/shell.toml" > "$HOME/.local/share/themes/Omarchy-Current/labwc/themerc"
-  python3 "$OMARCHY_PATH/render-labwc-buttons.py" "$state/theme/colors.toml" "$HOME/.local/share/themes/Omarchy-Current/labwc"
+  /usr/libexec/omarchy-render-labwc-theme "$state/theme/colors.toml" "$state/theme/shell.toml" > "$HOME/.local/share/themes/Omarchy-Current/labwc/themerc"
+  /usr/libexec/omarchy-render-labwc-buttons "$state/theme/colors.toml" "$HOME/.local/share/themes/Omarchy-Current/labwc"
 fi
 [[ -s "$state/theme/colors.toml" && -s "$state/theme/shell.toml" && -e "$state/background" ]] || exit 1
-# Render the KDE palette for installations initialized before this template.
-if [[ ! -s "$state/theme/kdeglobals.colors" && ! -e "$state/next-theme" ]]; then
+# Render the KDE palette and qtengine's colors for installations initialized
+# before these templates.
+if [[ ( ! -s "$state/theme/kdeglobals.colors" || ! -s "$state/theme/qtengine.colors" ) && ! -e "$state/next-theme" ]]; then
   mkdir "$state/next-theme"
   cp "$state/theme/colors.toml" "$state/next-theme/colors.toml"
-  if omarchy-theme-set-templates && [[ -s "$state/next-theme/kdeglobals.colors" ]]; then
-    cp "$state/next-theme/kdeglobals.colors" "$state/theme/kdeglobals.colors"
+  if omarchy-theme-set-templates; then
+    for rendered in kdeglobals.colors qtengine.colors; do
+      if [[ ! -s "$state/theme/$rendered" && -s "$state/next-theme/$rendered" ]]; then
+        cp "$state/next-theme/$rendered" "$state/theme/$rendered"
+      fi
+    done
   fi
   rm -rf -- "$state/next-theme"
+fi
+# qtengine's config, for homes made before it: a config the user already wrote
+# is theirs, as in upstream's migration.
+qt_config="${XDG_CONFIG_HOME:-$HOME/.config}/qtengine/config.json"
+if [[ ! -e $qt_config && ! -L $qt_config && -s $OMARCHY_PATH/config/qtengine/config.json ]]; then
+  install -Dm644 "$OMARCHY_PATH/config/qtengine/config.json" "$qt_config"
 fi
 if [[ -s "$state/theme/kdeglobals.colors" ]]; then
   "$OMARCHY_PATH/bin/omarchy-theme-set-kde" || echo 'Warning: could not update KDE colors' >&2
 fi
+# Upstream's app icon set in the theme's colors, once: a theme switch redraws it.
+if [[ ! -e "$state/icons.revision" ]]; then
+  omarchy-theme-set-icons || echo 'Warning: could not draw the app icons' >&2
+fi
 # Apply the same GTK light/dark and icon settings as upstream Omarchy.
 omarchy-theme-set-gnome || echo 'Warning: could not update GTK theme settings' >&2
-if command -v omarchy-greeter-theme-publish >/dev/null; then omarchy-greeter-theme-publish || true; fi
+omarchy-theme-set-qt || echo 'Warning: could not update Qt theme settings' >&2
 # This only registers the user hook and queues local theme state; it does not
 # copy or reuse the VM's Firefox profile. Package installation is a separate step.
+# Firefox's theme is not the desktop's: a failed setup is said and tried again
+# at the next login, and never keeps the desktop from starting.
 if command -v omafox >/dev/null; then
   if [[ ! -s "$HOME/.config/omarchy/hooks/theme-set.d/omafox" || ! -s "$HOME/.local/state/omafox/theme.json" ]]; then
-    omafox setup
+    omafox setup || echo 'Warning: could not set up the Firefox theme' >&2
   fi
-  [[ -s "$HOME/.config/omarchy/hooks/theme-set.d/omafox" && -s "$HOME/.local/state/omafox/theme.json" ]] || exit 1
 fi

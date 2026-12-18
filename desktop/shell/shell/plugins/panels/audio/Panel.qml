@@ -16,8 +16,8 @@ Panel {
 
   readonly property var sink: Pipewire.defaultAudioSink
   readonly property var source: Pipewire.defaultAudioSource
-  readonly property var nodes: Pipewire.nodes ? Pipewire.nodes.values : []
-  readonly property var mprisPlayers: Mpris.players ? Mpris.players.values : []
+  readonly property var nodes: (Startup.ready || opened) && Pipewire.nodes ? Pipewire.nodes.values : []
+  readonly property var mprisPlayers: opened && Mpris.players ? Mpris.players.values : []
   readonly property var mediaService: bar?.shell?.firstPartyServiceFor("omarchy.media")
   readonly property var activeMediaPlayer: mediaService ? mediaService.activePlayer : null
 
@@ -157,11 +157,11 @@ Panel {
   // Re-resolve whenever the selected output changes, and when nodes or links
   // come and go: a tuning being applied or removed underneath us, or a DSP sink
   // rerouted to another output, shows up as exactly that.
-  onSinkChanged: resolveVolumeSink()
-  onNodesChanged: volumeSinkResolveTimer.restart()
+  onSinkChanged: if (Startup.ready || opened) resolveVolumeSink()
+  onNodesChanged: if (Startup.ready || opened) volumeSinkResolveTimer.restart()
 
   Connections {
-    target: Pipewire.linkGroups
+    target: Startup.ready || root.opened ? Pipewire.linkGroups : null
     function onValuesChanged() { volumeSinkResolveTimer.restart() }
   }
 
@@ -179,6 +179,7 @@ Panel {
       volumeSinkName = String(sink.name)
       return
     }
+    if (!ShellFacts.hasReader("omarchy-audio-output-sink")) return
     if (volumeSinkProc.running) {
       volumeSinkStale = true
       return
@@ -369,6 +370,7 @@ Panel {
 
   onOpenedChanged: {
     if (opened) {
+      resolveVolumeSink()
       refreshDisplayAudioModels()
       focusSection = "output"
       selectedIndex = -1  // first keyboard cursor reveal starts on the output slider
@@ -490,9 +492,8 @@ Panel {
     return inputMuted ? "󰍭" : "󰍬"
   }
 
-  // Playful mood-name for a given output volume. Mirrors the brightness
-  // panel's brightnessName ladder; bands are wide enough that small
-  // tweaks don't rename the room you're in.
+  // Playful mood-name for a given output volume; bands are wide enough
+  // that small tweaks don't rename the room you're in.
   function outputVolumeName(volume, muted) {
     return Model.outputVolumeName(volume, muted, Commons.I18n.t)
   }
@@ -706,7 +707,7 @@ Panel {
 
   Timer {
     interval: 5000
-    running: root.opened
+    running: root.opened && ShellFacts.hasReader("omarchy-audio-sink-availability")
     repeat: true
     triggeredOnStart: true
     onTriggered: {
@@ -725,7 +726,11 @@ Panel {
     onTriggered: root.resolveVolumeSink()
   }
 
-  Component.onCompleted: root.resolveVolumeSink()
+  Connections {
+    target: ShellFacts
+    function onUpdated() { root.resolveVolumeSink() }
+  }
+  AfterStartup { onTriggered: root.resolveVolumeSink() }
 
   Timer {
     id: audioModelRefreshTimer
@@ -754,12 +759,15 @@ Panel {
     }
   }
 
-  KeyboardPanel {
+  // The content, for a host that shows it as a page (the control center).
+  readonly property Component pageContent: panel.content
+
+  LazyKeyboardPanel {
     id: panel
     anchorItem: button
     owner: root
     bar: root.bar
-    open: root.opened
+    open: root.popupOpen
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(380))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(560))
@@ -821,13 +829,24 @@ Panel {
             Text {
               id: heroIcon
               textFormat: Text.PlainText
-              text: root.outputIcon()
+              // Orchard: as a control center page, the way back.
+              text: root.hosted ? "󰁍" : root.outputIcon()
               color: root.bar.foreground
               font.family: root.bar.fontFamily
               font.pixelSize: Style.font.display
-              opacity: root.outputMuted ? 0.5 : 1.0
+              opacity: root.hosted ? 1.0 : (root.outputMuted ? 0.5 : 1.0)
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
+              // Pressed, it shrinks, as the control center's controls do.
+              scale: backPress.pressed ? 0.85 : 1
+              Behavior on scale { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+              MouseArea {
+                id: backPress
+                anchors.fill: parent
+                anchors.margins: -Style.space(10)
+                enabled: root.hosted
+                onClicked: root.close()
+              }
             }
 
             // Compact on/off switch on the trailing edge of the hero, and the

@@ -9,7 +9,7 @@ import "Model.js" as Model
 //
 // Left click reveals the calendar — asking "what is the date?" is what a
 // click on a clock means — right click walks the common label formats, and
-// middle click opens the timezone picker.
+// middle click opens the time zone (Settings > Date & Time).
 BarWidget {
   id: root
   moduleName: "omarchy.clock"
@@ -74,6 +74,7 @@ BarWidget {
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
 
   function open() {
+    panelLoader.active = true
     if (panelLoader.item) panelLoader.item.open()
   }
 
@@ -82,10 +83,12 @@ BarWidget {
   }
 
   function togglePanel() {
+    panelLoader.active = true
     if (panelLoader.item) panelLoader.item.toggle()
   }
 
   function toggleWeekStart() {
+    panelLoader.active = true
     if (panelLoader.item) panelLoader.item.toggleWeekStart()
   }
 
@@ -115,21 +118,27 @@ BarWidget {
     if ("hostWidget" in target) target.hostWidget = root
   }
 
+  // Orchard: a tight bar (a phone's notch ears) asks for less padding around
+  // the time. Both widths come from the label, not from the current state,
+  // as the power widget's do.
+  property bool compact: false
+  readonly property real naturalWidth: Math.max(12, button.labelWidth + 2 * Style.spaceReal(5))
+  readonly property real compactWidth: Math.max(12, button.labelWidth + 2 * Style.spaceReal(1))
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
   onBarChanged: injectPanel()
   onSettingsChanged: injectPanel()
 
-  SystemClock {
+  WallClock {
     id: clock
-    precision: root.showsSeconds ? SystemClock.Seconds : SystemClock.Minutes
+    step: root.showsSeconds ? 1000 : 60000
     onDateChanged: root.displayDate = date
   }
 
   Loader {
     id: panelLoader
-    active: true
+    active: false
     source: Qt.resolvedUrl("Panel.qml")
     visible: false
     onLoaded: {
@@ -159,14 +168,21 @@ BarWidget {
     labelVisible: !root.vertical
     hasVisualContent: root.vertical ? root.verticalLines.length > 0 : text !== ""
     fixedHeight: root.vertical ? root.verticalLines.length * Style.bar.iconSlot : -1
-    horizontalMargin: 5
+    horizontalMargin: root.compact ? 1 : 5
     verticalPadding: 8.75
     fontSize: Math.max(13, Style.font.body)
     tooltipText: I18n.t("clock.toggleFormat")
+    // The clock is text to read, not an icon to press, so a click never
+    // shrinks it; the format it cycles to, or the panel it opens, is feedback.
+    pressFeedbackButtons: Qt.NoButton
 
     onPressed: function(b) {
       if (b === Qt.RightButton) root.cycleFormat()
-      else if (b === Qt.MiddleButton) { if (root.bar) root.bar.run("omarchy-menu-timezone") }
+      // Orchard: the time zone is Settings' Date & Time.
+      else if (b === Qt.MiddleButton) { if (root.bar) root.bar.run("omarchy-settings datetime") }
+      // Orchard: the date and time open the notification center (SHELL-SPEC,
+      // step 3); upstream's calendar panel stays where there is none.
+      else if (root.bar && root.bar.shell && root.bar.shell.notificationCenter) root.bar.shell.notificationCenter.togglePopup()
       else root.togglePanel()
     }
 

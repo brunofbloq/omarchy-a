@@ -31,7 +31,7 @@ Panel {
   property var hostWidget: null
   readonly property var barIdentity: hostWidget || root
 
-  // ---- Today. SystemClock keeps this honest across midnight so the
+  // ---- Today. The wall clock keeps this honest across midnight so the
   //      highlight rolls over without the panel being reopened.
   property date today: new Date()
   readonly property string todayKey: Model.keyForDate(today)
@@ -95,18 +95,9 @@ Panel {
   function open() {
     refresh()
     root.controller.show()
-    // Set after showing, not before: showing hands the popout coordinator
-    // over, which closes whichever panel was open, and that close clears the
-    // shared flag. Deferring means the panel taking over always wins, while
-    // a handoff to a panel that does not manage the flag still leaves it
-    // cleared rather than stuck on.
-    Qt.callLater(function() {
-      if (root.opened) setCenterHoverRevealSuppressed(true)
-    })
   }
 
   function close() {
-    setCenterHoverRevealSuppressed(false)
     // Dismissing the panel mid-edit would otherwise leave the inputs up,
     // waiting behind a closed popup for the next time it opens.
     if (root.editingLife) root.cancelEditingLife()
@@ -122,15 +113,6 @@ Panel {
     if (root.bar && typeof root.bar.switchPanelFrom === "function")
       return root.bar.switchPanelFrom(root.barIdentity, direction)
     return false
-  }
-
-  // Summoning by hotkey moves no pointer, so a hover the bar was still
-  // holding must not keep the center indicators revealed behind the panel.
-  function setCenterHoverRevealSuppressed(value) {
-    if (root.bar && typeof root.bar.setCenterHoverRevealSuppressed === "function")
-      root.bar.setCenterHoverRevealSuppressed(value)
-    else if (root.bar && "centerHoverRevealSuppressed" in root.bar)
-      root.bar.centerHoverRevealSuppressed = value
   }
 
   function refresh() {
@@ -240,9 +222,8 @@ Panel {
     return String(labelLocale.dayName(weekday, Locale.ShortFormat)).toUpperCase()
   }
 
-  SystemClock {
+  WallClock {
     id: clock
-    precision: SystemClock.Minutes
     onDateChanged: {
       if (Model.keyForDate(clock.date) === String(root.todayKey)) return
       var followToday = root.viewingCurrentMonth
@@ -251,13 +232,113 @@ Panel {
     }
   }
 
+  // A card for a host that shows the panel as a page (the home screen's
+  // Today on a phone): this month at a glance, sized for a narrow width.
+  // The popup's content stays as it is.
+  readonly property Component pageContent: Component {
+    Column {
+      id: card
+      // The month's own weeks: the grid's trailing row of next month's days
+      // is left out.
+      readonly property var weeks: Model.monthGrid(root.today.getFullYear(), root.today.getMonth(), root.weekStart, root.todayKey)
+        .filter(function(week) { return week.days.some(function(day) { return day.inMonth }) })
+      readonly property real cellWidth: Math.floor((width - Style.space(16)) / 7)
+      readonly property int cellHeight: Style.space(28)
+      spacing: Style.space(4)
+      topPadding: Style.space(4)
+      bottomPadding: Style.space(4)
+
+      Item {
+        x: Style.space(8)
+        width: card.width - 2 * x
+        height: monthName.height + Style.space(6)
+
+        Text {
+          id: monthName
+          textFormat: Text.PlainText
+          text: root.labelLocale.standaloneMonthName(root.today.getMonth(), Locale.LongFormat)
+          color: Commons.Color.accent
+          font.family: root.contentFontFamily
+          font.pixelSize: Style.font.heading
+          font.bold: true
+        }
+        Text {
+          textFormat: Text.PlainText
+          anchors.right: parent.right
+          anchors.baseline: monthName.baseline
+          text: Commons.I18n.formatNumber(root.today.getFullYear())
+          color: Qt.darker(root.contentForeground, 1.5)
+          font.family: root.contentFontFamily
+          font.pixelSize: Style.font.body
+        }
+      }
+
+      Row {
+        x: Style.space(8)
+        Repeater {
+          model: root.weekdays
+          Text {
+            required property var modelData
+            textFormat: Text.PlainText
+            width: card.cellWidth
+            horizontalAlignment: Text.AlignHCenter
+            text: String(root.labelLocale.dayName(modelData, Locale.NarrowFormat)).toUpperCase()
+            color: Qt.darker(root.contentForeground, 1.5)
+            font.family: root.contentFontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+        }
+      }
+
+      Repeater {
+        model: card.weeks
+        Row {
+          required property var modelData
+          x: Style.space(8)
+          Repeater {
+            model: modelData.days
+            Item {
+              required property var modelData
+              width: card.cellWidth
+              height: card.cellHeight
+
+              // Today, filled: at this size an outline is easy to miss.
+              Rectangle {
+                visible: modelData.today
+                anchors.centerIn: parent
+                width: Math.min(parent.width, parent.height)
+                height: width
+                radius: width / 2
+                color: Commons.Color.accent
+              }
+              Text {
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                visible: modelData.inMonth
+                text: Commons.I18n.formatNumber(modelData.day)
+                color: modelData.today ? Commons.Color.background
+                  : (modelData.weekend ? Qt.darker(root.contentForeground, 1.45) : root.contentForeground)
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.body
+                font.bold: modelData.today
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   KeyboardPanel {
     id: panel
     anchorItem: root.anchorItem
     owner: root.barIdentity
     bar: root.bar
-    open: root.opened
-    centerOnBar: true
+    open: root.popupOpen
+    // Anchor under the widget rather than the middle of the bar, so the
+    // popup follows wherever the widget is placed.
+    centerOnBar: false
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(560))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)

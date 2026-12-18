@@ -37,7 +37,7 @@ BarWidget {
   }
 
   FileView {
-    path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy/monitor-workspaces"
+    path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy/monitors/workspaces"
     watchChanges: true
     printErrors: false
     onFileChanged: reload()
@@ -156,6 +156,7 @@ BarWidget {
   }
 
   function readMode() {
+    if (!ShellFacts.hypr) return
     if (modeProc.running) {
       root.modeStale = true
       return
@@ -185,8 +186,8 @@ BarWidget {
     root.bar.run(command)
   }
 
-  Component.onCompleted: refresh()
-  onMonitorChanged: root.showActiveMode()
+  AfterStartup { onTriggered: root.refresh() }
+  onMonitorChanged: if (Startup.ready) root.showActiveMode()
 
   Connections {
     target: root.monitor

@@ -18,10 +18,58 @@ Item {
   // shell started, so a one-off read on startup, on a power source change and
   // after omarchy-powerprofiles-set (which asks for it over IPC) recovers.
   property string activePowerProfile: ""
+  property var mediaRefreshProfiles: ["power-saver"]
+  readonly property bool activeProfileMediaRefresh30Hz: mediaRefreshProfiles.indexOf(activePowerProfile) >= 0
   property bool powerProfileReadPending: false
   property int powerProfileSignals: 0
   property int powerProfileReadSignals: 0
-  readonly property bool powerSaverOnBattery: BatteryModel.isPowerSaverOnBattery(UPower.onBattery, activePowerProfile)
+
+  // A top-up to 100 % once (Settings > Power > Battery): ended here once the
+  // battery is full or the charger is unplugged (BatteryModel.shouldEndTopUp).
+  // The saved choice is read at start and when omarchy-battery-limit changes
+  // it (refreshChargeLimit); only while a top-up runs does anything follow it.
+  FileView {
+    id: chargeChoice
+    path: "/var/lib/omarchy-a/battery-charge"
+    printErrors: false
+    onLoaded: root.chargeChoiceText = text()
+    onLoadFailed: root.chargeChoiceText = ""
+  }
+  property string chargeChoiceText: ""
+  readonly property bool topUp: BatteryModel.topUpOn(chargeChoiceText)
+  onTopUpChanged: checkTopUp()
+
+  function refreshChargeLimit() {
+    chargeChoice.reload()
+  }
+
+  function checkTopUp() {
+    if (!BatteryModel.shouldEndTopUp(topUp, UPower.displayDevice, UPower.onBattery, UPowerDeviceState.FullyCharged)) return
+    // An unplug may be a moment's glitch while the charger renegotiates.
+    if (UPower.onBattery) topUpEndDebounce.restart()
+    else endTopUp()
+  }
+
+  function endTopUp() {
+    if (topUpEndProcess.running || !topUp) return
+    topUpEndProcess.running = true
+  }
+
+  // No exit handler: a successful omarchy-battery-limit refreshes the shell
+  // itself, and checking again after a failed one would retry it in a loop.
+  Process { id: topUpEndProcess; command: ["omarchy-battery-limit", "on"] }
+
+  Timer {
+    id: topUpEndDebounce
+    interval: 2000
+    onTriggered: if (root.topUp && UPower.onBattery) root.endTopUp()
+  }
+
+  Connections {
+    target: root.topUp ? UPower.displayDevice : null
+    function onPercentageChanged() { root.checkTopUp() }
+    function onStateChanged() { root.checkTopUp() }
+  }
 
   PersistentProperties {
     id: persisted
@@ -29,8 +77,9 @@ Item {
     property bool notifiedLowBattery: false
   }
 
+  // The shown (smoothed) percentage; the empty-battery sleep reads the raw one.
   function batteryPercentage() {
-    return BatteryModel.batteryPercentage(UPower.displayDevice)
+    return BatteryStatus.percentage >= 0 ? BatteryStatus.percentage : BatteryModel.batteryPercentage(UPower.displayDevice)
   }
 
   function isDischarging() {
@@ -38,7 +87,7 @@ Item {
   }
 
   function checkBattery() {
-    var state = BatteryModel.shouldWarnLowBattery(UPower.displayDevice, UPower.onBattery, UPowerDeviceState.Discharging, batteryThreshold, persisted.notifiedLowBattery)
+    var state = BatteryModel.shouldWarnLowBattery(UPower.displayDevice, UPower.onBattery, UPowerDeviceState.Discharging, batteryThreshold, persisted.notifiedLowBattery, BatteryStatus.percentage)
     persisted.notifiedLowBattery = state.notifiedLowBattery
     if (state.notify) sendLowBatteryWarning(state.level)
   }
@@ -95,15 +144,15 @@ Item {
 
   Process {
     id: powerProfileReadProcess
-    // Read the property straight from the daemon rather than via
-    // `powerprofilesctl get`. That is a PyGObject script, and spawning a Python
-    // interpreter for it trips a CPython 3.14 shutdown race
-    // (python/cpython#124619): the GLib D-Bus worker thread re-enters the
-    // interpreter after finalization and the process dies with SIGSEGV.
-    command: ["busctl", "--json=short", "get-property", "net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles", "ActiveProfile"]
+    // One snapshot for the session. Only Settings needs the full hardware probe.
+    command: ["busctl", "--json=short", "call", "org.freedesktop.UPower.PowerProfiles", "/org/omarchy/PowerProfiles", "org.omarchy.PowerProfiles", "GetProfileState"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.activePowerProfile = BatteryModel.profileAfterRead(root.activePowerProfile, text, root.powerProfileReadSignals, root.powerProfileSignals)
+      onStreamFinished: {
+        var state = BatteryModel.profileAfterRead(root.activePowerProfile, text, root.powerProfileReadSignals, root.powerProfileSignals)
+        root.mediaRefreshProfiles = state.media
+        root.activePowerProfile = state.active
+      }
     }
     onExited: {
       // Deferred: the process still reports running while it signals exit.
@@ -123,11 +172,12 @@ Item {
     target: "battery"
 
     function refreshPowerProfile(): void { root.refreshPowerProfile() }
+    function refreshChargeLimit(): void { root.refreshChargeLimit() }
   }
 
   Timer {
     interval: 30000
-    running: true
+    running: Startup.ready
     repeat: true
     triggeredOnStart: true
     onTriggered: root.checkBattery()
@@ -137,10 +187,11 @@ Item {
     target: UPower
     function onOnBatteryChanged() {
       root.checkBattery()
+      root.checkTopUp()
       root.applyPowerProfile()
       root.refreshPowerProfile()
     }
   }
 
-  Component.onCompleted: root.refreshPowerProfile()
+  AfterStartup { onTriggered: root.applyPowerProfile() }
 }

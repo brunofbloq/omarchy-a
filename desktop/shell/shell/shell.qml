@@ -1,15 +1,23 @@
 //@ pragma OmarchyLoadPatch
+// Orchard: the shell's one ordinary window is Settings, so its windows carry
+// Settings' identity (desktop entry org.omarchy.settings) in Exposé and the
+// dock rather than Quickshell's.
+//@ pragma AppId org.omarchy.settings
 import QtQuick
 import QtQml.Models
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
+import Quickshell.Wayland
 
 import qs.Commons
 import qs.Commons as Commons
+import qs.Ui
 
 import "plugins/bar"
-import "plugins/dock"
+import "controlcenter"
+import "notificationcenter"
+import "settings"
 import "services"
 import "services/AuthServiceStore.js" as AuthServiceStore
 
@@ -24,13 +32,135 @@ ShellRoot {
   property BarWidgetRegistry barWidgetRegistry: BarWidgetRegistry { }
   property AppLibrary appLibrary: AppLibrary { }
 
-  // Keep the stock Apps menu action (`omarchy-shell omarchy.dock apps`)
-  // without mapping Hyprland's dock or restoring the obsolete Home strip.
-  AppGrid { id: appGrid; appLibrary: shell.appLibrary }
+  // Orchard: the home screen answers the stock Apps menu action
+  // (`omarchy-shell omarchy.dock apps`): Home, Super and the menu's Apps go
+  // home (labwc's home action, the bottom swipe's whole way), Super+Space
+  // opens its search; the overview opening puts the search away.
   ShellIpc {
     target: "omarchy.dock"
-    function apps(): void { appGrid.toggle() }
+    function apps(): void { Quickshell.execDetached(["labwc", "--home"]) }
+    function search(): void { Quickshell.execDetached(["omarchy-shell", "omarchy.home", "toggleSearch"]) }
+    function closeApps(): void { Quickshell.execDetached(["omarchy-shell", "-q", "omarchy.home", "closeSearch"]) }
+    function openApps(): void { Quickshell.execDetached(["labwc", "--home"]) }
   }
+
+  // The overview (labwc's) with no window left to pick goes on to the home
+  // screen, as Home does from it: at once when its last window closes, and
+  // 2 s after it opened with none. omarchy-overview-changed tells it.
+  property bool overviewOpen: false
+  readonly property int openWindowCount: ToplevelManager.toplevels.values.length
+  onOpenWindowCountChanged: if (overviewOpen && openWindowCount === 0 && !overviewEmpty.running)
+    Quickshell.execDetached(["labwc", "--home"])
+  Timer {
+    id: overviewEmpty
+    interval: 2000
+    onTriggered: if (shell.overviewOpen && shell.openWindowCount === 0)
+      Quickshell.execDetached(["labwc", "--home"])
+  }
+  ShellIpc {
+    target: "omarchy.overview"
+    function opened(): void {
+      shell.overviewOpen = true
+      if (shell.openWindowCount === 0) overviewEmpty.restart()
+    }
+    function closed(): void {
+      shell.overviewOpen = false
+      overviewEmpty.stop()
+    }
+  }
+
+  component CenterLoader: OnDemandLoader {
+    id: center
+    required property string noteName
+    readonly property bool opened: !!item && item.opened
+    readonly property bool mapped: !!item && item.mapped
+    requested: mapped
+    function open() { if (!opened) load().open() }
+    function close() { if (item) item.close() }
+    function toggle() { load().toggle() }
+    function togglePopup() { load().togglePopup() }
+    function beginPull() { load().beginPull() }
+    function pullTo(distance) { if (item) item.pullTo(distance) }
+    function endPull(velocity) { if (item) item.endPull(velocity) }
+
+    // Home and the bottom swipe read a nonempty marker while this center is
+    // open. Writing "" only truncates the file, and that write is skipped
+    // when the cache is already empty, so a "1" from a crashed shell stayed
+    // and every Home press only "closed" a center that was not open. Closing
+    // removes the file. One writer, run again until it matches, so an open
+    // that arrives during the removal still wins. A new shell removes both
+    // notes before this runs (omarchy-launch-shell); this removes one again
+    // at startup, including a shell that was not started that way.
+    property bool noteReady: false
+    property string noteWant: ""
+    function writeOpenNote() {
+      if (noteWriter.running) return
+      var want = opened ? "opened" : "closed"
+      if (noteReady && noteWant === want) return
+      noteWriter.want = want
+      var root = Quickshell.env("OMARCHY_PATH") || "/usr/share/omarchy"
+      noteWriter.command = [root + "/bin/omarchy-center-note", want, noteName]
+      noteWriter.running = true
+    }
+    Process {
+      id: noteWriter
+      property string want: ""
+      onExited: function(exitCode) {
+        if (exitCode !== 0) return
+        center.noteWant = noteWriter.want
+        center.noteReady = true
+        // running is still true in this handler; the follow-up has to wait
+        // until it is not, or an open that arrived during the removal is dropped.
+        Qt.callLater(center.writeOpenNote)
+      }
+    }
+    Component.onCompleted: writeOpenNote()
+    onOpenedChanged: writeOpenNote()
+  }
+
+  readonly property CenterLoader controlCenter: CenterLoader {
+    id: controlCenterLoader
+    keepAlive: !!item && item.writingBrightness
+    noteName: "omarchy-control-center-open"
+    readonly property var rootShell: shell
+    readonly property bool popupStyle: !!item && item.popupStyle
+    property ControlCenterModules modules: ControlCenterModules { shell: controlCenterLoader.rootShell; center: controlCenterLoader.item }
+    sourceComponent: ControlCenter { shell: controlCenterLoader.rootShell; modules: controlCenterLoader.modules }
+  }
+  ShellIpc {
+    target: "omarchy.controlcenter"
+    function toggle(): void { shell.controlCenter.toggle() }
+    function open(): void { shell.controlCenter.open() }
+    function close(): void { shell.controlCenter.close() }
+    function page(module: string): void { shell.controlCenter.load().openPage(module) }
+  }
+  readonly property CenterLoader notificationCenter: CenterLoader {
+    id: notificationCenterLoader
+    noteName: "omarchy-notification-center-open"
+    readonly property var rootShell: shell
+    OnDemandLoader {
+      id: weatherLoader
+      requested: notificationCenterLoader.mapped
+      // Built between frames, not inside the first open: its forecast comes
+      // from the network after it is made anyway, so the centre's first
+      // frames need not wait for the panel.
+      asynchronous: true
+      keepAlive: true
+      sourceComponent: NotificationWeather { shell: notificationCenterLoader.rootShell }
+    }
+    sourceComponent: NotificationCenter { shell: notificationCenterLoader.rootShell; weather: weatherLoader.item }
+  }
+  ShellIpc {
+    target: "omarchy.notificationcenter"
+    function toggle(): void { shell.notificationCenter.toggle() }
+    function open(): void { shell.notificationCenter.open() }
+    function close(): void { shell.notificationCenter.close() }
+  }
+
+  readonly property var settingsHost: shell
+  readonly property Settings settings: Settings { shell: settingsHost }
+  // Orchard: the notch's strip on a turned notched panel (services/NotchSafeArea.qml).
+  NotchSafeArea { }
 
   property bool keyboardVisible: false
   readonly property string keyboardStatePath: (Quickshell.env("XDG_RUNTIME_DIR") || "/run/user/1000") + "/omarchy-keyboard-visible"
@@ -48,6 +178,7 @@ ShellRoot {
   }
   property BrightnessKeys brightnessKeys: BrightnessKeys { host: shell }
   property BackgroundIntro bootIntro: BackgroundIntro { host: shell }
+  property BackgroundSwitch backgroundSwitch: BackgroundSwitch { intro: shell.bootIntro }
 
   property string home: Quickshell.env("HOME")
 
@@ -85,13 +216,23 @@ ShellRoot {
 
   property var defaultsConfig: builtinShellConfig
   property var shellConfig: builtinShellConfig
+  // shell.json has text the shell could not use; persisting would replace it with defaults.
+  property bool userConfigUnreadable: false
   property bool pluginReloading: false
   property bool pluginReloadPending: false
+  property bool localPluginNeedsReload: false
 
   Timer {
     id: localPluginReloadTimer
     interval: 150
-    onTriggered: shell.reloadPlugins()
+    onTriggered: {
+      if (shell.localPluginNeedsReload) {
+        shell.localPluginNeedsReload = false
+        shell.reloadPlugins()
+      } else {
+        shell.rescanPlugins()
+      }
+    }
   }
 
   onShellConfigChanged: {
@@ -115,6 +256,7 @@ ShellRoot {
         console.warn("shell.json parse failed, using defaults:", e)
       }
     }
+    userConfigUnreadable = !!userText.trim() && !user
     shellConfig = user || defaults
   }
 
@@ -140,6 +282,10 @@ ShellRoot {
     var payload = JSON.parse(JSON.stringify(nextConfig))
     payload.version = 1
     shellConfig = payload
+    if (userConfigUnreadable) {
+      console.warn("shell.json is unreadable, not overwriting it; fix it to save bar changes")
+      return
+    }
     userConfigFile.setText(JSON.stringify(payload, null, 2) + "\n")
   }
 
@@ -188,9 +334,7 @@ ShellRoot {
     pluginRegistry.firstPartyDir = shell.firstPartyPluginsDir
     pluginRegistry.shellConfigProvider = function() { return shell.shellConfig }
     pluginRegistry.shellConfigMutator = function(mutate) { shell.mutateShellConfig(mutate) }
-    // PluginRegistry.ensureUserDir() runs in its own Component.onCompleted and
-    // chains rescan() once the directory exists. We also kick a scan here in
-    // case the user dir already existed at startup.
+    // Discover the lock, bar and IPC immediately. The user plugin watcher starts later.
     pluginRegistry.rescan()
     shell._syncServices()
   }
@@ -1120,6 +1264,10 @@ ShellRoot {
       for (var id in shell._pluginAppLibraryApis)
         shell._pluginAppLibraryApis[id].appsChanged()
     }
+    function onRemovalNeedsTerminal() {
+      for (var id in shell._pluginAppLibraryApis)
+        shell._pluginAppLibraryApis[id].removalNeedsTerminal()
+    }
   }
 
   // Writes inline settings to a bar layout entry or top-level plugin entry in
@@ -1510,6 +1658,18 @@ ShellRoot {
         firstParty: !!manifest.__isFirstParty
       }
 
+      // Settings lists every enabled widget, even though the default bar
+      // uses only a few. Publish their metadata without compiling the panels.
+      // Custom bars still get a real Component when they read the entry.
+      if ((!existing || existing.url !== url) && !shell.pluginRegistry.inBar(pluginId)) {
+        existing = { url: url, resolve: shell.deferredWidget(registryKey, url) }
+        setPluginWidgetComponent(registryKey, existing)
+      }
+      if (existing && existing.url === url && existing.resolve) {
+        shell.barWidgetRegistry.registerDeferred(registryKey, existing.resolve, meta)
+        continue
+      }
+
       // A load already in flight for this URL registers itself when it
       // finishes. Starting a second one produces a second Component for the
       // same widget, and swapping a slot's component rebuilds its item —
@@ -1547,6 +1707,34 @@ ShellRoot {
     pluginWidgetComponents = ({})
   }
 
+  // A rescan asked for while another scan ran; it stays a rescan.
+  property bool pluginRescanPending: false
+
+  // The watcher names a plugin by its folder, which need not be its manifest
+  // id (Superwhisper's superwhisper-panel folder holds superwhisper.panel).
+  function localPluginLoaded(dirName) {
+    var dir = String(shell.pluginRegistry.pluginsDir || "").replace(/\/+$/, "") + "/" + dirName
+    var installed = shell.pluginRegistry.installedPlugins || ({})
+    for (var id in installed) {
+      var source = String((installed[id] && installed[id].__sourceDir) || "").replace(/\/+$/, "")
+      if (source === dir) return true
+    }
+    return false
+  }
+
+  // Rescan without closing anything: the syncs after the scan add, update and
+  // drop plugins in place. Only fresh code needs the full reload, which closes
+  // every panel and unloads every service. A first login linking a new
+  // plugin's panel (Superwhisper's setup) otherwise closed the menu and
+  // blanked the wallpaper.
+  function rescanPlugins() {
+    if (shell.pluginReloading || shell.pluginRegistry.scanning) {
+      shell.pluginRescanPending = true
+      return
+    }
+    shell.pluginRegistry.rescan()
+  }
+
   function reloadPlugins() {
     if (shell.pluginReloading || shell.pluginRegistry.scanning) {
       shell.pluginReloadPending = true
@@ -1572,13 +1760,18 @@ ShellRoot {
   Connections {
     target: shell.pluginRegistry
     function onLocalPluginChanged(pluginId) {
-      console.log("Local plugin changed, reloading:", pluginId)
+      // An edit to a plugin the shell already runs needs its fresh code; a
+      // plugin that just appeared only needs adding.
+      if (shell.localPluginLoaded(pluginId))
+        shell.localPluginNeedsReload = true
+      console.log("Local plugin changed:", pluginId)
       localPluginReloadTimer.restart()
     }
     function onScanFinished() {
       if (shell.pluginReloadPending) {
         shell.pluginReloadPending = false
         shell.pluginReloading = false
+        shell.pluginRescanPending = false
         Qt.callLater(shell.reloadPlugins)
         return
       }
@@ -1586,6 +1779,10 @@ ShellRoot {
       shell._syncServices()
       shell.syncPanelEntries()
       shell.syncPluginWidgets()
+      if (shell.pluginRescanPending) {
+        shell.pluginRescanPending = false
+        Qt.callLater(shell.rescanPlugins)
+      }
     }
   }
 
@@ -1594,6 +1791,18 @@ ShellRoot {
     for (var k in pluginWidgetComponents) if (k !== registryKey) next[k] = pluginWidgetComponents[k]
     if (entry) next[registryKey] = entry
     pluginWidgetComponents = next
+  }
+
+  function deferredWidget(id, url) {
+    var component = null
+    return function() {
+      if (!component) {
+        component = Qt.createComponent(url, Component.PreferSynchronous)
+        if (component.status === Component.Error)
+          shell.pluginRegistry.pluginLoadFailed(id, component.errorString())
+      }
+      return component.status === Component.Error ? null : component
+    }
   }
 
   function loadPluginWidget(registryKey, url, meta) {
@@ -1697,8 +1906,13 @@ ShellRoot {
   // to the user like qs ipc's own. Like qs ipc, it belongs to one shell: the
   // one running this config on this display. omarchy-shell derives the same
   // name from the same two values.
-  readonly property string ipcSocketPath: Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-shell-"
-    + Qt.md5(shell.omarchyPath + "/shell\n" + Quickshell.env("WAYLAND_DISPLAY")).slice(0, 16) + ".sock"
+  readonly property string ipcSocketPath: {
+    var display = Quickshell.env("WAYLAND_DISPLAY") || ""
+    var id = shell.omarchyPath === "/usr/share/omarchy" && /^wayland-[0-9]+$/.test(display)
+      ? "display-" + display
+      : Qt.md5(shell.omarchyPath + "/shell\n" + display).slice(0, 16)
+    return Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-shell-" + id + ".sock"
+  }
 
   SocketServer {
     active: shell.omarchyPath !== ""
@@ -1774,15 +1988,77 @@ ShellRoot {
 
   // ---------------------------------------------------------- shell IPC
 
+  // Hold a single press for the double-press window. Check the lock again
+  // on expiry since a lock request can arrive while the timer is armed.
+  function homeLocked() {
+    var state = IpcRegistry.call("lock", "isLocked", [])
+    return state.ran ? state.output !== "false" : Quickshell.env("OMARCHY_START_LOCKED") === "1"
+  }
+  Timer {
+    id: homePress
+    property double stamp: 0
+    property bool dismissedCenter: false
+    // Presses under 300 ms apart are a double, told by their own times.
+    interval: 300
+    onTriggered: {
+      if (dismissedCenter || shell.homeLocked()) { stamp = 0; return }
+      // Home is the bottom swipe's whole way: the windows into the overview
+      // and on, out of the way of the home screen (labwc). The stamp stays:
+      // a second press that took longer to get here is still a double.
+      Quickshell.execDetached(["labwc", "--home"])
+    }
+  }
+
   ShellIpc {
     target: "shell"
+
+    function home(overview: string, timestamp: string): void {
+      if (shell.homeLocked()) { homePress.stop(); homePress.stamp = 0; return }
+      var dismissed = shell.controlCenter.opened || shell.notificationCenter.opened
+      shell.controlCenter.close()
+      shell.notificationCenter.close()
+      var stamp = Number(timestamp)
+      if (overview === "1") {
+        // In the overview, as in an iPhone's app switcher: on to the home screen.
+        homePress.stop()
+        homePress.stamp = 0
+        Quickshell.execDetached(["labwc", "--home"])
+      } else if (overview === "1" || (homePress.stamp > 0 && stamp >= homePress.stamp && stamp - homePress.stamp < 300)) {
+        homePress.stop()
+        homePress.stamp = 0
+        Quickshell.execDetached(["labwc", "--overview"])
+      } else {
+        homePress.stamp = stamp
+        homePress.dismissedCenter = dismissed
+        homePress.restart()
+      }
+    }
 
     function prepareThemeIntro(fromPath: string, token: string, colorsB64: string, shellB64: string): void {
       shell.bootIntro.prepareTheme(fromPath, token, colorsB64, shellB64)
     }
 
-    function finishThemeIntro(token: string): void {
-      shell.bootIntro.finishTheme(token)
+    // A theme switch whose cover is up hands the rest over: the still, the
+    // intro if there is one, the reveal and Hyprland's reload.
+    function playThemeIntro(token: string, stillPath: string, introPath: string, prepared: string): string {
+      return shell.backgroundSwitch.play(token, stillPath, introPath, prepared)
+    }
+
+    // omarchy-theme-bg-set's change, with the intro it found or none.
+    function switchBackground(path: string, introPath: string): string {
+      return shell.backgroundSwitch.switchTo(path, introPath)
+    }
+
+    // What the latest background selection names, ahead of the link while
+    // its change is still queued or setting up.
+    function selectedBackground(): string {
+      return shell.backgroundSwitch.selected()
+    }
+
+    // A cover is up or revealing, so the screen does not yet show a frame a
+    // new switch could capture as its own outgoing cover.
+    function themeIntroBusy(): string {
+      return shell.backgroundSwitch.busy ? "pending" : "ready"
     }
 
     function themeIntroStatus(token: string): string {
@@ -1795,6 +2071,20 @@ ShellRoot {
 
     function ping(): string {
       return "ok"
+    }
+
+    function closeAllWindows(): string {
+      shell.appLibrary.closeAllToplevels()
+      return "ok"
+    }
+
+    function windowCount(): string {
+      return String(shell.appLibrary.toplevelCount())
+    }
+
+    // omarchy-launch-or-focus: "true" when a matching window was focused.
+    function focusWindow(pattern: string): string {
+      return shell.appLibrary.focusToplevel(pattern) ? "true" : "false"
     }
 
     function applyTheme(colorsB64: string, shellB64: string): string {
@@ -1821,7 +2111,13 @@ ShellRoot {
       return Commons.InputMethodState.cycle(direction === "back") ? "ok" : "not running"
     }
 
+    // Adds, updates and drops plugins in place, leaving running ones alone.
     function rescanPlugins(): void {
+      shell.rescanPlugins()
+    }
+
+    // Rebuilds every plugin from fresh code, for an update that kept its manifest.
+    function reloadPlugins(): void {
       shell.reloadPlugins()
     }
 

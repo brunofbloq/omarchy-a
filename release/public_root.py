@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 import tarfile
 import tempfile
 
-from .common import group_membership, PROJECT, SYSTEM, NETWORK_RULE
+from .common import group_membership
 from release.package_permissions import privileged_entries, apply as apply_package_permissions
 from release.architecture import validate, check_elf
 
@@ -30,113 +30,6 @@ def safe_name(name):
     return str(path)
 
 
-def desktop_replacements():
-    prefix = 'home/tablet/.local/share/omarchy-ipad/'
-    replacements = {prefix + name: (PROJECT / 'desktop/shell' / name).read_bytes() for name in (
-        'shell/shell.qml', 'shell/Ui/BarIconButton.qml', 'labwc-rc.xml',
-        'shell/plugins/panels/power/Panel.qml', 'shell/plugins/panels/power/Model.js',
-        'shell/plugins/panels/bluetooth/Model.js', 'shell/plugins/panels/bluetooth/Panel.qml',
-        'bin/omarchy-bluetooth-device')}
-    replacements['home/tablet/.config/labwc/rc.xml'] = (PROJECT / 'desktop/shell/labwc-rc.xml').read_bytes()
-    replacements['home/tablet/.config/labwc/autostart'] = (PROJECT / 'desktop/configuration/labwc-autostart').read_bytes()
-    return replacements
-
-
-def cursor_files(directory, architecture='aarch64'):
-    validate(architecture)
-    record = json.loads((directory / 'manifest.json').read_text())
-    pin = json.loads((PROJECT / 'desktop/cursor/wtype.json').read_text())
-    if record.get('schema') != 1 or record.get('architecture') != architecture or record.get('source') != pin:
-        raise ValueError('Incompatible startup cursor helper receipt')
-    files = {}
-    for name, destination, mode in (
-            ('wtype', 'usr/libexec/omarchy-wtype', 0o755),
-            ('LICENSE', 'usr/share/licenses/omarchy-wtype/LICENSE', 0o644)):
-        path = directory / name
-        if path.is_symlink() or not path.is_file():
-            raise ValueError('Invalid startup cursor helper file: ' + name)
-        data = path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != record['files'].get(name):
-            raise ValueError('Startup cursor helper differs from receipt: ' + name)
-        if name == 'wtype':
-            check_elf(data, architecture, 'startup cursor helper')
-        files[destination] = (data, mode)
-    files['etc/omarchy/cursor-helper.json'] = (json.dumps(record, sort_keys=True).encode(), 0o644)
-    return files
-
-
-def bluetooth_files(directory):
-    record = json.loads((directory / 'manifest.json').read_text())
-    pin = json.loads((PROJECT / 'desktop/bluetooth/dbus-next.json').read_text())
-    if record.get('schema') != 1 or record.get('source') != pin:
-        raise ValueError('Incompatible Bluetooth dependency receipt')
-    files = {}
-    if not {'lib/dbus_next/__init__.py', 'LICENSE'} <= record['files'].keys():
-        raise ValueError('Incomplete Bluetooth dependency receipt')
-    for name, digest in record['files'].items():
-        if name != 'LICENSE' and not (name.startswith('lib/dbus_next/') and name.endswith('.py')):
-            raise ValueError('Unexpected Bluetooth dependency file')
-        if safe_name(name) != name:
-            raise ValueError('Unsafe Bluetooth dependency path')
-        path = directory / name
-        if path.is_symlink() or not path.is_file():
-            raise ValueError('Invalid Bluetooth dependency file')
-        data = path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError('Bluetooth dependency differs from receipt')
-        destination = ('usr/share/licenses/omarchy-bluetooth-dbus-next/LICENSE' if name == 'LICENSE'
-                       else 'usr/lib/omarchy-bluetooth/' + name.removeprefix('lib/'))
-        files[destination] = (data, 0o644)
-    files['etc/omarchy/bluetooth-helper.json'] = (json.dumps(record, sort_keys=True).encode(), 0o644)
-    return files
-
-
-def labwc_files(directory, architecture='aarch64'):
-    validate(architecture)
-    record = json.loads((directory / 'manifest.json').read_text())
-    pin = json.loads((PROJECT / 'desktop/labwc/source.json').read_text())
-    if record.get('schema') != 1 or record.get('source') != pin:
-        raise ValueError('Incompatible Labwc component receipt')
-    # Earlier AArch64 Labwc receipts predate the architecture field.
-    if record.get('architecture', 'aarch64') != architecture:
-        raise ValueError('Labwc component architecture differs from root')
-    expected = {'labwc', 'LICENSE', 'source.tar.gz', '0001-cancel-super-tap-on-pointer.patch',
-                'packages.lock', 'compiler.txt', 'version.txt'}
-    if record.get('files', {}).keys() != expected:
-        raise ValueError('Incomplete Labwc component')
-    files = {}
-    for name, digest in record['files'].items():
-        path = directory / name
-        if path.is_symlink() or not path.is_file() or sha(path) != digest:
-            raise ValueError('Labwc component differs from receipt')
-        destination = 'usr/bin/labwc' if name == 'labwc' else 'usr/share/licenses/omarchy-labwc/' + name
-        data = path.read_bytes()
-        if name == 'labwc' and (data.startswith(b'\x7fELF') or 'architecture' in record or architecture == 'armv7h'):
-            check_elf(data, architecture, 'Labwc')
-        files[destination] = (data, 0o755 if name == 'labwc' else 0o644)
-    if record['files']['source.tar.gz'] != pin['sha256'] or record['files']['0001-cancel-super-tap-on-pointer.patch'] != pin['patch_sha256']:
-        raise ValueError('Labwc corresponding source differs from pin')
-    files['etc/omarchy/labwc-helper.json'] = (json.dumps(record, sort_keys=True).encode(), 0o644)
-    return files
-
-
-def desktop_additions():
-    name = 'home/tablet/.local/share/omarchy-ipad/shell/bluetooth-pairing/shell.qml'
-    return {name: ((PROJECT / 'desktop/shell/shell/bluetooth-pairing/shell.qml').read_bytes(), 0o644)}
-
-
-def system_files():
-    additions = {}
-    for path in sorted(SYSTEM.rglob('*')):
-        if path.is_file() and not path.is_symlink():
-            name = path.relative_to(SYSTEM).as_posix()
-            data = path.read_bytes()
-            mode = 0o440 if name.startswith('etc/sudoers.d/') else (
-                0o755 if name.startswith('usr/libexec/') else 0o644)
-            additions[name] = (data, mode)
-    return additions
-
-
 def access_files(tools, architecture='aarch64'):
     """orchard's static dropbear (SSH) and BusyBox (DHCP on usb0) for the system's own services.
 
@@ -153,9 +46,14 @@ def access_files(tools, architecture='aarch64'):
     return result
 
 
-def build(base, base_receipt, outdir, release, cursor_tools, bluetooth_tools=None, labwc_tools=None, tools=None,
-          splash=None, architecture='aarch64'):
-    """The root image for every platform: no kernel, DTBs or modules (orchard's layer has them)."""
+def build(base, base_receipt, outdir, release, tools=None, splash=None, architecture='aarch64'):
+    """The root image for every platform: no kernel, DTBs or modules (orchard's layer has them).
+
+    The base is the installed packages, this repository's omarchy-a among
+    them (system/assemble-rootfs); what is added here is what only an image
+    has: orchard's access tools, the boot splash, the release's name and the
+    services a first boot starts.
+    """
     validate(architecture)
     if outdir.exists():
         raise ValueError('Choose a new release output directory')
@@ -166,24 +64,16 @@ def build(base, base_receipt, outdir, release, cursor_tools, bluetooth_tools=Non
         raise ValueError('Base root differs from receipt')
     privileges = privileged_entries(base)
     privileged_digests = {}
-    additions = cursor_files(cursor_tools, architecture)
-    additions.update(bluetooth_files(bluetooth_tools or PROJECT / 'out/desktop/bluetooth-tools'))
-    additions.update(labwc_files(labwc_tools or PROJECT / 'out/desktop/labwc-tools', architecture))
-    desktop_extra = desktop_additions()
-    additions.update(desktop_extra)
-    additions['etc/omarchy/package-privileges.json'] = (json.dumps(privileges, sort_keys=True).encode(), 0o644)
-    additions.update(system_files())
+    additions = {'etc/omarchy/package-privileges.json': (json.dumps(privileges, sort_keys=True).encode(), 0o644)}
     if tools:
         additions.update(access_files(tools, architecture))
     if splash:
         # orchard launch paints it before the kernel (orchard docs/boot-contract.md).
         additions['usr/share/orchard/splash'] = (Path(splash).read_bytes(), 0o644)
-    additions['etc/polkit-1/rules.d/60-omarchy-tablet-network.rules'] = (NETWORK_RULE.read_bytes(), 0o644)
     additions['etc/orchard/release.json'] = (json.dumps({'protocol': 1, 'release': release}).encode(), 0o644)
     if privileges.keys() & additions.keys():
         raise ValueError('Runtime must not override privileged package files')
-    qml_path = 'home/tablet/.local/share/omarchy-ipad/shell/shell.qml'
-    replacements = desktop_replacements()
+    qml_path = 'usr/share/omarchy/shell/shell.qml'
     outdir.parent.mkdir(parents=True, exist_ok=True)
     seen, directories, expanded, count = set(), set(), 0, 0
     base_stamp = None
@@ -191,10 +81,11 @@ def build(base, base_receipt, outdir, release, cursor_tools, bluetooth_tools=Non
         temporary = Path(temp)
         archive = temporary / 'rootfs.tar.zst'
         with archive.open('wb') as raw, subprocess.Popen(
-                # -19 --long: 39% smaller than -1 for the same root (704 vs 1154 MiB), so
-                # 39% less to send over the device's ~12 MB/s USB link; decompression
-                # stays fast and needs no option (the window stays at zstd's default limit).
-                ['zstd', '-T0', '-19', '--long', '--check', '-q', '-c'], stdin=subprocess.PIPE, stdout=raw) as compressor:
+                # zstd's default level: this archive only carries the root to the block
+                # image (orchard.image.root_image), the audit and the smoke test; it is
+                # never published. What the device downloads is root.blocks.zst, compressed
+                # there. -19 --long here cost about five and a half minutes per build.
+                ['zstd', '-T0', '--check', '-q', '-c'], stdin=subprocess.PIPE, stdout=raw) as compressor:
             with tarfile.open(fileobj=compressor.stdin, mode='w|') as target:
                 def add(member, data=None):
                     nonlocal expanded, count
@@ -232,17 +123,6 @@ def build(base, base_receipt, outdir, release, cursor_tools, bluetooth_tools=Non
                                 raise ValueError('Base release stamp differs from its receipt')
                         if member.name in ('etc/group', 'etc/gshadow'):
                             data = group_membership(data, shadow=member.name == 'etc/gshadow')
-                        if member.name in replacements:
-                            data = replacements[member.name]
-                        if member.name == 'arch-ipad-ui-manifest.json':
-                            manifest = json.loads(data)
-                            for name, replacement in replacements.items():
-                                if name not in manifest:
-                                    raise ValueError('Desktop replacement is absent from base manifest: ' + name)
-                                manifest[name] = hashlib.sha256(replacement).hexdigest()
-                            for name, (content, mode) in desktop_extra.items():
-                                manifest[name] = hashlib.sha256(content).hexdigest()
-                            data = (json.dumps(manifest, indent=2) + '\n').encode()
                         if data is not None:
                             member.size = len(data)
                         if member.name in privileges:
@@ -269,8 +149,11 @@ def build(base, base_receipt, outdir, release, cursor_tools, bluetooth_tools=Non
                 # A login on orchard's USB serial console as well, like minimal-linux.
                 wants = [('multi-user.target.wants/' + unit, unit) for unit in
                          ('omarchy-pacman-init.service', 'orchard-usb-network.service', 'orchard-ssh.service',
-                          'omarchy-powerd.service')]
+                          'omarchy-powerd.service', 'omarchy-powerprofilesd.service', 'omarchy-wifi-country.service',
+                          'omarchy-big-cores.service')]
                 wants.append(('getty.target.wants/serial-getty@ttyGS0.service', 'serial-getty@.service'))
+                # A weekly trim of the storage, as assemble-rootfs enables it.
+                wants.append(('timers.target.wants/fstrim.timer', 'fstrim.timer'))
                 # BindsTo stops the USB network when usb0 goes; usb0's return starts it again
                 wants.append(('sys-subsystem-net-devices-usb0.device.wants/orchard-usb-network.service',
                               'orchard-usb-network.service'))
@@ -283,9 +166,8 @@ def build(base, base_receipt, outdir, release, cursor_tools, bluetooth_tools=Non
             compressor.stdin.close()
             if compressor.wait():
                 raise ValueError('Public root compression failed')
-        required = {'lib', 'usr/lib/systemd/systemd', 'etc/group', 'etc/gshadow', qml_path,
-                    'arch-ipad-ui-manifest.json'}
-        if not required <= seen or not privileges.keys() <= seen or not replacements.keys() <= seen:
+        required = {'lib', 'usr/lib/systemd/systemd', 'etc/group', 'etc/gshadow', qml_path}
+        if not required <= seen or not privileges.keys() <= seen:
             raise ValueError('Incomplete public root or privileged package metadata')
         if record.get('release') is not None and base_stamp is None:
             raise ValueError('Base release stamp is missing')
@@ -300,13 +182,13 @@ def build(base, base_receipt, outdir, release, cursor_tools, bluetooth_tools=Non
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('base', 'base-receipt', 'outdir', 'cursor-tools', 'bluetooth-tools', 'labwc-tools'):
+    for name in ('base', 'base-receipt', 'outdir'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--release', required=True)
     parser.add_argument('--architecture', choices=('aarch64', 'armv7h'), default='aarch64')
     args = parser.parse_args()
-    print(json.dumps(build(args.base, args.base_receipt, args.outdir, args.release, args.cursor_tools,
-                           args.bluetooth_tools, args.labwc_tools, architecture=args.architecture), indent=2))
+    print(json.dumps(build(args.base, args.base_receipt, args.outdir, args.release,
+                           architecture=args.architecture), indent=2))
 
 
 if __name__ == '__main__':

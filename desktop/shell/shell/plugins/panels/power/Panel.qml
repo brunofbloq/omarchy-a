@@ -14,26 +14,29 @@ Panel {
   // manageIpc: false so this panel can own the single IpcHandler the target
   // permits — needed for the togglePercentage method below.
   manageIpc: false
-  property var batteryInfo: ({})
-  readonly property bool externalPower: batteryInfo.external_power === "connected"
+  // Orchard: the battery state lives in Status.qml, which the status cluster
+  // and the lock share; these names stay the panel's.
+  Status { id: status }
+  readonly property var batteryInfo: status.batteryInfo
+  readonly property bool externalPower: status.externalPower
   property var profiles: []
   property string activeProfile: ""
   property int profileIndex: 0
   property bool cursorActive: false
   readonly property bool showPercentage: setting("showPercentage", true) === true
+  // Orchard: a tight bar (a phone's notch ears) asks for the icon alone, and measures
+  // the widget at both widths to decide.
+  property bool compact: false
+  readonly property bool showText: showPercentage && !compact
+  readonly property real naturalWidth: Style.bar.iconSlot * (showPercentage && !button.vertical ? 2 : 1)
+  readonly property real compactWidth: Style.bar.iconSlot
   // With the percentage shown the button paints a text block wider than an
   // icon, so the open-panel mark takes the painted width instead of the
   // icon-sized fraction of the slot the fallback assumes.
-  readonly property real openPanelIndicatorWidth: showPercentage && !button.vertical ? button.glyphPaintedWidth : 0
-  readonly property var batteryDevice: {
-    var device = UPower.displayDevice
-    if (device && device.isPresent) return device
-    var measured = Model.batteryPercentage(null, root.batteryInfo)
-    // Do not invent a charging/discharging state when only capacity is known.
-    return measured === null ? null : { isPresent: true, percentage: measured / 100, state: 0 }
-  }
-  readonly property bool batteryPresent: batteryDevice !== null
-  readonly property var displayedPercentage: Model.batteryPercentage(batteryDevice, batteryInfo)
+  readonly property real openPanelIndicatorWidth: showText && !button.vertical ? button.glyphPaintedWidth : 0
+  readonly property var batteryDevice: status.batteryDevice
+  readonly property bool batteryPresent: status.batteryPresent
+  readonly property var displayedPercentage: status.displayedPercentage
 
   function upowerStates() {
     return {
@@ -55,7 +58,7 @@ Panel {
 
   function batteryIcon() {
     var device = root.batteryDevice
-    return Model.batteryIcon(device, root.discharging, upowerStates(), root.externalPower)
+    return Model.batteryIcon(device, root.discharging, upowerStates(), root.externalPower, root.displayedPercentage)
   }
 
   function modeLabel() {
@@ -75,6 +78,20 @@ Panel {
   readonly property bool discharging: {
     var device = UPower.displayDevice
     return !!(device && device.isPresent && device.state === UPowerDeviceState.Discharging)
+  }
+  // False from the moment external power arrives until the battery has had
+  // time to report a charge rate measured with it. Some batteries refresh
+  // the rate only every half minute, and until then it reads 0 W.
+  property bool chargeRateFresh: true
+  onDischargingChanged: {
+    chargeRateFresh = discharging
+    if (discharging) chargeRateSettle.stop()
+    else chargeRateSettle.restart()
+  }
+  Timer {
+    id: chargeRateSettle
+    interval: 90000
+    onTriggered: root.chargeRateFresh = true
   }
   readonly property bool chargeThresholdActive: {
     var device = UPower.displayDevice
@@ -141,19 +158,13 @@ Panel {
 
   // The actual battery state stays visible; whimsical flow phrases cannot
   // replace truthful charging/discharging feedback in this preview.
-  readonly property string heroStatusText: modeLabel()
+  // Without a battery (a page in the control center) it says so.
+  readonly property string heroStatusText: batteryPresent ? modeLabel()
+    : Commons.I18n.t("power.noBattery", "No battery found")
 
   function refresh() {
-    if (!batteryProc.running) batteryProc.running = true
-    if (!profilesProc.running) profilesProc.running = true
-  }
-
-  function updateKeyValue(raw) {
-    var next = Model.parseKeyValue(raw)
-    // Keep last known good data if a refresh briefly returns nothing — happens
-    // around AC plug/unplug events. Avoids the section collapsing mid-transition.
-    if (Object.keys(next).length > 0) batteryInfo = next
-    else batteryInfo = Object.assign({}, batteryInfo, { external_power: "unknown" })
+    status.refresh()
+    if (ShellFacts.hasReader("powerprofilesctl") && !profilesProc.running && !root.profiles.length) profilesProc.running = true
   }
 
   function updateProfiles(raw) {
@@ -184,7 +195,7 @@ Panel {
   }
 
   ShellIpc {
-    target: "omarchy.power"
+    target: root.hosted ? "" : "omarchy.power"
 
     function open() { root.open() }
     function close() { root.close() }
@@ -196,7 +207,9 @@ Panel {
 
   onOpenedChanged: {
     if (opened) {
-      if (!batteryPresent) {
+      // The bar's button hides without a battery; the control center's page
+      // still opens, and says there is none.
+      if (!batteryPresent && !hosted) {
         // Deferred: closing here writes the very property whose change
         // is being notified, which QML reports as a binding loop for
         // Panel.opened on every open attempt without a battery.
@@ -212,21 +225,15 @@ Panel {
   }
 
   onBatteryPresentChanged: {
-    if (!batteryPresent) close()
-    else Qt.callLater(root.refresh)
+    if (!batteryPresent && !hosted) close()
+    else if (Startup.ready || opened) Qt.callLater(root.refresh)
   }
 
-  Component.onCompleted: refresh()
+  AfterStartup { onTriggered: root.refresh() }
 
   visible: batteryPresent
   implicitWidth: batteryPresent ? button.implicitWidth : 0
   implicitHeight: batteryPresent ? button.implicitHeight : 0
-
-  Process {
-    id: batteryProc
-    command: ["omarchy-battery-status", "--shell"]
-    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.updateKeyValue(text) }
-  }
 
   Process {
     id: profilesProc
@@ -236,19 +243,24 @@ Panel {
 
   Process {
     id: actionProc
-    onExited: root.refresh()
+    onExited: refreshProfiles.restart()
   }
 
+  // Get the installed list once. PowerProfiles delivers external changes
+  // (including the performance profile becoming available) over D-Bus.
+  Connections {
+    target: ShellFacts.hasReader("powerprofilesctl") ? PowerProfiles : null
+    function onProfileChanged() { refreshProfiles.restart() }
+    function onHasPerformanceProfileChanged() { refreshProfiles.restart() }
+  }
+  Connections {
+    target: ShellFacts
+    function onUpdated() { root.refresh() }
+  }
   Timer {
-    interval: 1000
-    // Discovery must not depend on a charger event or UPower.isPresent.
-    running: true
-    repeat: true
-    triggeredOnStart: true
-    onTriggered: {
-      if (root.opened) root.refresh()
-      else if (!batteryProc.running) batteryProc.running = true
-    }
+    id: refreshProfiles
+    interval: 100
+    onTriggered: if (profilesProc.running) restart(); else profilesProc.running = true
   }
 
   // Rotate the status phrase while the panel is open and we're in a
@@ -267,7 +279,7 @@ Panel {
     id: phraseSwap
     PropertyAnimation {
       target: panel.loadedContent ? panel.loadedContent.heroStatus : null; property: "opacity"
-      to: 0.0; duration: Style.duration(180); easing.type: Easing.OutQuad
+      to: 0.0; duration: Style.duration(150); easing.type: Easing.OutCubic
     }
     ScriptAction {
       script: {
@@ -277,7 +289,7 @@ Panel {
     }
     PropertyAnimation {
       target: panel.loadedContent ? panel.loadedContent.heroStatus : null; property: "opacity"
-      to: 1.0; duration: Style.duration(260); easing.type: Easing.InQuad
+      to: 1.0; duration: Style.duration(200); easing.type: Easing.OutCubic
     }
   }
 
@@ -299,10 +311,10 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.batteryIcon()
-    labelText: root.showPercentage && !vertical && root.displayedPercentage !== null
+    labelText: root.showText && !vertical && root.displayedPercentage !== null
       ? Commons.I18n.formatNumber(root.displayedPercentage) + "%" : ""
     labelFontSize: Math.max(13, Style.font.body)
-    slotSize: Style.bar.iconSlot * (root.showPercentage && !vertical ? 2 : 1)
+    slotSize: Style.bar.iconSlot * (root.showText && !vertical ? 2 : 1)
     tooltipText: ""
     onPressed: function(b) {
       if (!root.batteryPresent) return
@@ -311,12 +323,15 @@ Panel {
     }
   }
 
-  KeyboardPanel {
+  // The content, for a host that shows it as a page (the control center).
+  readonly property Component pageContent: panel.content
+
+  LazyKeyboardPanel {
     id: panel
     anchorItem: button
     owner: root
     bar: root.bar
-    open: root.opened && root.batteryPresent
+    open: root.popupOpen && root.batteryPresent
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(380))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
@@ -335,195 +350,218 @@ Panel {
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
-      Column {
-        id: column
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        spacing: Style.space(14)
-
-        // ---------- Hero: battery icon · title/status · percentage ----------
-        Item {
-          width: parent.width
-          implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, heroPercent.implicitHeight)
-
-          Text {
-            id: heroIcon
-            textFormat: Text.PlainText
-            text: root.batteryIcon()
-            color: root.bar.foreground
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.display
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-
-            Behavior on color { ColorAnimation { duration: Style.duration(200) } }
-          }
-
-          Column {
-            id: heroLabels
-            anchors.left: heroIcon.right
-            anchors.leftMargin: Style.space(14)
-            anchors.right: heroPercent.left
-            anchors.rightMargin: Style.space(10)
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(2)
-
-            Text {
-              text: Commons.I18n.t("power.battery")
-              textFormat: Text.PlainText
-              color: root.bar.foreground
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.title
-              font.bold: true
-              elide: Text.ElideRight
-              width: parent.width
-            }
-
-            Text {
-              id: heroStatus
-              textFormat: Text.PlainText
-              text: root.heroStatusText.toUpperCase()
-              color: Qt.darker(root.bar.foreground, 1.4)
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-              font.letterSpacing: 1.2
-              elide: Text.ElideRight
-              width: parent.width
-            }
-          }
-
-          Text {
-            id: heroPercent
-            textFormat: Text.PlainText
-            text: root.reading(root.batteryInfo.percentage) || "—"
-            color: root.bar.foreground
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.displayLarge
-            font.bold: true
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-
-            Behavior on color { ColorAnimation { duration: Style.duration(200) } }
-          }
-        }
-
-        // ---------- Battery progress bar ----------
-        Item {
-          width: parent.width
-          implicitHeight: Style.space(8)
-
-          Rectangle {
-            id: barTrack
-            anchors.fill: parent
-            radius: height / 2
-            color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.12)
-          }
-
-          Rectangle {
-            id: barFill
-            anchors.left: barTrack.left
-            anchors.verticalCenter: barTrack.verticalCenter
-            height: barTrack.height
-            radius: barTrack.radius
-            color: root.batteryFillColor
-            width: Math.max(barTrack.height, barTrack.width * root.batteryFraction)
-
-            Behavior on width { NumberAnimation { duration: Style.duration(320); easing.type: Easing.OutCubic } }
-            Behavior on color { ColorAnimation { duration: Style.duration(220) } }
-
-            // Subtle pulse while charging — visible signal that energy is flowing in.
-            SequentialAnimation on opacity {
-              running: root.charging && !root.fullyCharged && root.opened && !Style.reduceMotion
-              loops: Animation.Infinite
-              alwaysRunToEnd: true
-              NumberAnimation { from: 1.0; to: 0.55; duration: 950; easing.type: Easing.InOutSine }
-              NumberAnimation { from: 0.55; to: 1.0; duration: 950; easing.type: Easing.InOutSine }
-            }
-          }
-        }
-
-        // ---------- Stats ----------
-        // Visibility is intentionally only gated by "we've ever loaded data" so
-        // the section never collapses mid-transition. fullyCharged is *not* part
-        // of the condition: UPower briefly reports FullyCharged on plug-in when
-        // the battery sits above the charge-control start threshold, and we
-        // refuse to flicker the whole panel for that ~1s window.
-        Row {
-          visible: root.batteryInfo.percentage !== undefined
-          width: parent.width
-          spacing: Style.space(20)
-
-          Column {
-            width: (parent.width - parent.spacing) / 2
-            spacing: Style.spacing.labelGap
-            InfoPair { label: Commons.I18n.t("power.batterySize"); value: root.reading(root.batteryInfo.size) }
-            InfoPair { label: Commons.I18n.t("power.chargeCycles"); value: root.reading(root.batteryInfo.cycles) || "—" }
-          }
-
-          Column {
-            width: (parent.width - parent.spacing) / 2
-            spacing: Style.spacing.labelGap
-            InfoPair {
-              label: root.chargeThresholdActive ? Commons.I18n.t("power.chargeLimit") : (root.discharging ? Commons.I18n.t("power.timeLeft") : root.charging ? Commons.I18n.t("power.timeToFull") : Commons.I18n.t("power.batteryState"))
-              value: root.chargeThresholdActive ? (root.reading(root.batteryInfo.threshold) || "—") : (root.batteryFlowIdle ? "—" : (root.batteryInfo.time || "—"))
-            }
-            InfoPair {
-              label: root.chargeThresholdActive ? Commons.I18n.t("power.batteryState") : (root.discharging ? Commons.I18n.t("power.discharging") : root.charging ? Commons.I18n.t("power.charging") : Commons.I18n.t("power.batteryState"))
-              value: root.chargeThresholdActive ? Commons.I18n.t("power.holding") : (root.batteryFlowIdle ? "—" : (root.reading(root.batteryInfo.rate) || "—"))
-            }
-          }
-        }
-
-        // ---------- Power profile picker ----------
-        PanelSeparator {
-          visible: root.profiles.length > 0
-          foreground: root.bar.foreground
-        }
+      // Scrolls when the screen is too short for the whole panel (a large
+      // display scale, landscape); otherwise it is not interactive.
+      Flickable {
+        id: scroll
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: column.implicitHeight
+        clip: interactive
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+        interactive: contentHeight > height + 1
 
         Column {
-          visible: root.profiles.length > 0
-          width: parent.width
-          spacing: Style.space(10)
+          id: column
+          width: scroll.width
+          spacing: Style.space(14)
 
-          PanelSectionHeader {
-            text: Commons.I18n.t("power.powerProfile")
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
+          // ---------- Hero: battery icon · title/status · percentage ----------
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, heroPercent.implicitHeight)
+
+            Text {
+              id: heroIcon
+              textFormat: Text.PlainText
+              // Orchard: as a control center page, the way back.
+              text: root.hosted ? "󰁍" : root.batteryIcon()
+              color: root.bar.foreground
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.display
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+
+              Behavior on color { ColorAnimation { duration: Style.duration(200) } }
+              // Pressed, it shrinks, as the control center's controls do.
+              scale: backPress.pressed ? 0.85 : 1
+              Behavior on scale { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+              MouseArea {
+                id: backPress
+                anchors.fill: parent
+                anchors.margins: -Style.space(10)
+                enabled: root.hosted
+                onClicked: root.close()
+              }
+            }
+
+            Column {
+              id: heroLabels
+              anchors.left: heroIcon.right
+              anchors.leftMargin: Style.space(14)
+              anchors.right: heroPercent.left
+              anchors.rightMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+
+              Text {
+                text: Commons.I18n.t("power.battery")
+                textFormat: Text.PlainText
+                color: root.bar.foreground
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.title
+                font.bold: true
+                elide: Text.ElideRight
+                width: parent.width
+              }
+
+              Text {
+                id: heroStatus
+                textFormat: Text.PlainText
+                text: root.heroStatusText.toUpperCase()
+                color: Qt.darker(root.bar.foreground, 1.4)
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                font.letterSpacing: 1.2
+                elide: Text.ElideRight
+                width: parent.width
+              }
+            }
+
+            Text {
+              id: heroPercent
+              textFormat: Text.PlainText
+              text: root.reading(root.batteryInfo.percentage) || "—"
+              color: root.bar.foreground
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.displayLarge
+              font.bold: true
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+
+              Behavior on color { ColorAnimation { duration: Style.duration(200) } }
+            }
           }
 
-          Row {
-            id: profileRow
+          // ---------- Battery progress bar ----------
+          Item {
+            visible: root.batteryPresent
             width: parent.width
-            spacing: Style.space(6)
+            implicitHeight: Style.space(8)
 
-            readonly property real cellWidth: root.profiles.length > 0
-              ? (width - spacing * (root.profiles.length - 1)) / root.profiles.length
-              : 0
+            Rectangle {
+              id: barTrack
+              anchors.fill: parent
+              radius: height / 2
+              color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.12)
+            }
 
-            Repeater {
-              model: root.profiles
-              Button {
-                required property var modelData
-                required property int index
-                width: profileRow.cellWidth
-                iconText: root.profileIcon(String(modelData))
-                iconSize: Style.font.title
-                text: Model.profileLabel(modelData, Commons.I18n.t)
-                fontSize: Style.font.bodySmall
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
-                bordered: true
-                active: root.activeProfile === modelData
-                hasCursor: root.cursorActive && root.profileIndex === index
-                onClicked: root.setProfile(modelData)
-                onHovered: function(h) {
-                  if (h) {
-                    root.cursorActive = true
-                    root.profileIndex = index
+            Rectangle {
+              id: barFill
+              anchors.left: barTrack.left
+              anchors.verticalCenter: barTrack.verticalCenter
+              height: barTrack.height
+              radius: barTrack.radius
+              color: root.batteryFillColor
+              width: Math.max(barTrack.height, barTrack.width * root.batteryFraction)
+
+              Behavior on width { NumberAnimation { duration: Style.duration(320); easing.type: Easing.OutCubic } }
+              Behavior on color { ColorAnimation { duration: Style.duration(220) } }
+
+              // Subtle pulse while charging — visible signal that energy is flowing in.
+              SequentialAnimation on opacity {
+                running: root.charging && !root.fullyCharged && root.opened && !Style.reduceMotion
+                loops: Animation.Infinite
+                alwaysRunToEnd: true
+                NumberAnimation { from: 1.0; to: 0.55; duration: Style.duration(950); easing.type: Easing.InOutSine }
+                NumberAnimation { from: 0.55; to: 1.0; duration: Style.duration(950); easing.type: Easing.InOutSine }
+              }
+            }
+          }
+
+          // ---------- Stats ----------
+          // Visibility is intentionally only gated by "we've ever loaded data" so
+          // the section never collapses mid-transition. fullyCharged is *not* part
+          // of the condition: UPower briefly reports FullyCharged on plug-in when
+          // the battery sits above the charge-control start threshold, and we
+          // refuse to flicker the whole panel for that ~1s window.
+          Row {
+            visible: root.batteryInfo.percentage !== undefined
+            width: parent.width
+            spacing: Style.space(20)
+
+            Column {
+              width: (parent.width - parent.spacing) / 2
+              spacing: Style.spacing.labelGap
+              InfoPair { label: Commons.I18n.t("power.batterySize"); value: root.reading(root.batteryInfo.size) }
+              InfoPair { label: Commons.I18n.t("power.chargeCycles"); value: root.reading(root.batteryInfo.cycles) || "—" }
+            }
+
+            Column {
+              width: (parent.width - parent.spacing) / 2
+              spacing: Style.spacing.labelGap
+              InfoPair {
+                label: root.chargeThresholdActive ? Commons.I18n.t("power.chargeLimit") : (root.discharging ? Commons.I18n.t("power.timeLeft") : root.charging ? Commons.I18n.t("power.timeToFull") : Commons.I18n.t("power.batteryState"))
+                value: root.chargeThresholdActive ? (root.reading(root.batteryInfo.threshold) || "—") : (root.batteryFlowIdle ? "—" : (root.batteryInfo.time || "—"))
+              }
+              InfoPair {
+                label: root.chargeThresholdActive ? Commons.I18n.t("power.batteryState") : (root.discharging ? Commons.I18n.t("power.discharging") : root.charging ? Commons.I18n.t("power.charging") : Commons.I18n.t("power.batteryState"))
+                value: root.chargeThresholdActive ? Commons.I18n.t("power.holding") : (root.batteryFlowIdle ? "—" : (root.reading(root.batteryInfo.rate) || "—"))
+              }
+            }
+          }
+
+          // ---------- Power profile picker ----------
+          PanelSeparator {
+            visible: root.profiles.length > 0
+            foreground: root.bar.foreground
+          }
+
+          Column {
+            visible: root.profiles.length > 0
+            width: parent.width
+            spacing: Style.space(10)
+
+            PanelSectionHeader {
+              text: Commons.I18n.t("power.powerProfile")
+              foreground: root.bar.foreground
+              fontFamily: root.bar.fontFamily
+            }
+
+            Row {
+              id: profileRow
+              width: parent.width
+              spacing: Style.space(6)
+
+              readonly property real cellWidth: root.profiles.length > 0
+                ? (width - spacing * (root.profiles.length - 1)) / root.profiles.length
+                : 0
+
+              Repeater {
+                model: root.profiles
+                Button {
+                  required property var modelData
+                  required property int index
+                  width: profileRow.cellWidth
+                  iconText: root.profileIcon(String(modelData))
+                  iconSize: Style.font.title
+                  text: Model.profileLabel(modelData, Commons.I18n.t)
+                  fontSize: Style.font.bodySmall
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  horizontalPadding: Style.spacing.controlPaddingX
+                  verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
+                  bordered: true
+                  active: root.activeProfile === modelData
+                  hasCursor: root.cursorActive && root.profileIndex === index
+                  onClicked: root.setProfile(modelData)
+                  onHovered: function(h) {
+                    if (h) {
+                      root.cursorActive = true
+                      root.profileIndex = index
+                    }
                   }
                 }
               }

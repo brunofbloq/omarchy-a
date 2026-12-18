@@ -73,7 +73,7 @@ BarWidget {
           // Stopped, the title reads from its start again.
           onRunningChanged: if (!running) labelText.x = 0
           loops: Animation.Infinite
-          duration: Math.max(6000, labelText.implicitWidth * 25)
+          duration: Style.duration(Math.max(6000, labelText.implicitWidth * 25))
           from: scrollClip.width
           to: -labelText.implicitWidth
           easing.type: Easing.Linear
@@ -107,12 +107,13 @@ BarWidget {
     onExited: if (root.bar) root.bar.hideTooltip(root)
   }
 
-  PopupCard {
+  OnDemandLoader { id: popupLoader; requested: root.popupOpen; sourceComponent: root.popupComponent }
+  property Component popupComponent: PopupCard {
     id: popup
     anchorItem: root
     bar: root.bar
     owner: root
-    open: root.popupOpen
+    open: !!popupLoader.item && root.popupOpen
     contentWidth: popup.fittedContentWidth(Style.space(320))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
@@ -133,7 +134,7 @@ BarWidget {
           borderSpec: Border.controlSpec("normal", root.bar.foreground, Commons.Color.accent)
 
           // Decode the art at the size it is drawn, not the size the player
-          // serves it at. The popup is built on every monitor at startup.
+          // serves it at.
           SizedImage {
             anchors.fill: parent
             anchors.margins: Style.space(2)

@@ -482,9 +482,12 @@ QtObject {
           restoredEntry.id = sourceId
           config.bar.layout[cloneLocation.section][cloneLocation.index] = restoredEntry
         }
-      } else if (cloneLocation.kind === "plugin") {
-        config.plugins.splice(cloneLocation.index, 1)
       }
+      // A multi-kind clone can sit in the bar and in plugins[] at once, and
+      // either record alone would keep it active.
+      config.plugins = config.plugins.filter(function(entry) {
+        return !entry || Util.canonicalWidgetId(String(entry.id)) !== cloneId
+      })
     }
 
     if (cloneShouldRestoreSource(config, cloneId)) removeDisabled(config, sourceId)
@@ -542,12 +545,19 @@ QtObject {
 
       var isFirstParty = manifest && manifest.__isFirstParty
       var location = findEntryLocation(config, key)
+      // A widget that also carries a non-bar kind (panel, service, menu) can
+      // hold both a bar.layout entry and a plugins[] record. findEntryLocation
+      // matches any of them, so keying the restore off it left a widget whose
+      // bar entry was removed (disable) unreplaceable (enable) while a residual
+      // plugins[] record survived: the enable branch never ran and the layout
+      // entry stayed gone. Key the restore off bar presence instead.
+      var onBar = findBarLocation(config, key, "").found
 
       if (value) {
         removeDisabled(config, key)
         var entry = { id: key }
         var insertedWithPlacement = false
-        if (!location.found && isBarWidget) {
+        if (!onBar && isBarWidget) {
           var sourceLocation = clonedFrom ? findEntryLocation(config, clonedFrom) : { found: false }
           if (sourceLocation.kind === "bar") {
             var sourceEntry = config.bar.layout[sourceLocation.section][sourceLocation.index]
@@ -657,9 +667,11 @@ QtObject {
       merged[tk] = thirdParty[tk]
     }
 
+    hasThirdParty = Object.keys(thirdParty).length > 0
     installedPlugins = merged
     registryRevision++
     scanning = false
+    syncLocalPluginWatcher()
     pluginsChanged()
     scanFinished()
   }
@@ -687,9 +699,20 @@ QtObject {
   // any plugin watcher whose parent is no longer a shell; a live shell's
   // watcher — parented to it — is left alone. The [i] keeps this script's
   // own command line from matching its search.
+  property bool hasThirdParty: false
+
+  function syncLocalPluginWatcher() {
+    var want = hasThirdParty
+    if (!want) {
+      localPluginWatcherRestart.stop()
+      localPluginWatcher.running = false
+    } else if (!localPluginWatcher.running) {
+      localPluginWatcher.running = true
+    }
+  }
+
   property Process watcherReaper: Process {
     onExited: {
-      localPluginWatcher.running = true
       registry.rescan()
     }
   }
@@ -731,12 +754,15 @@ QtObject {
         if (pluginId) registry.localPluginChanged(pluginId)
       }
     }
-    onExited: localPluginWatcherRestart.restart()
+    onExited: {
+      if (registry.hasThirdParty)
+        localPluginWatcherRestart.restart()
+    }
   }
 
   property Timer localPluginWatcherRestart: Timer {
     interval: 1000
-    onTriggered: localPluginWatcher.running = true
+    onTriggered: registry.syncLocalPluginWatcher()
   }
 
   function rescan() {
@@ -787,10 +813,12 @@ QtObject {
     // Hidden entries are not plugins: clone staging dirs, remove backups.
     if (relative.indexOf(".") === 0) return ""
     if (relative.indexOf("/.git/") !== -1 || relative.endsWith("/.git")) return ""
+    // Bytecode a plugin's Python helper writes on import would otherwise reload it, restart the helper, and loop.
+    if (/\/__pycache__(\/|$)/.test(relative)) return ""
 
     var slash = relative.indexOf("/")
     return slash === -1 ? relative : relative.slice(0, slash)
   }
 
-  Component.onCompleted: ensureUserDir()
+  property AfterStartup watcherSetup: AfterStartup { onTriggered: registry.ensureUserDir() }
 }
